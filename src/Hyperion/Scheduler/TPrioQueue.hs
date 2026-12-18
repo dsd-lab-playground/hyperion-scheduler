@@ -39,9 +39,29 @@ read (MkTPrioQueue qVar _) = do
   writeTVar qVar queue'
   pure x
 
+-- | Number of elements in the queue.
+size :: TPrioQueue k a -> STM Int
+size (MkTPrioQueue qVar _) = MaxQueue.size <$> readTVar qVar
+
 -- | Return the first element of a TPrioQueue, or Nothing if
 -- the queue is empty. Does not block. Modeled on 'tryPeekTQueue'.
 tryPeek :: TPrioQueue k a -> STM (Maybe a)
 tryPeek (MkTPrioQueue qVar _) = do
   queue <- readTVar qVar
   pure $ fmap snd $ MaxQueue.getMax queue
+
+-- | lab (bootstrap-compute #1064): the first @n@ elements, highest priority first. Does not block.
+peekN :: Ord k => Int -> TPrioQueue k a -> STM [a]
+peekN n (MkTPrioQueue qVar _) = map snd . MaxQueue.take n <$> readTVar qVar
+
+-- | lab (bootstrap-compute #1064): remove the first element, among the first @n@, that satisfies the predicate, and
+-- return it. The others go back with their priorities. Nothing changes if none of the first @n@ satisfies it.
+removeFirstWhere :: Ord k => Int -> (a -> Bool) -> TPrioQueue k a -> STM (Maybe a)
+removeFirstWhere n p (MkTPrioQueue qVar _) = do
+  queue <- readTVar qVar
+  let (front, rest) = MaxQueue.splitAt n queue
+  case break (p . snd) front of
+    (_, []) -> pure Nothing
+    (before, (_, x) : after) -> do
+      writeTVar qVar $ foldr (uncurry MaxQueue.insert) rest (before ++ after)
+      pure (Just x)

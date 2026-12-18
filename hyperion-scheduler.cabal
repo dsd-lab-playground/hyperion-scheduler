@@ -1,11 +1,11 @@
 cabal-version: 1.12
 
--- This file has been generated from package.yaml by hpack version 0.39.1.
+-- This file has been generated from package.yaml by hpack version 0.39.6.
 --
 -- see: https://github.com/sol/hpack
 
 name:           hyperion-scheduler
-version:        0.2.0.0
+version:        0.3.0.0
 author:         Vasiliy Dommes,
                 David Simmons-Duffin
 maintainer:     vasdommes@gmail.com
@@ -23,35 +23,49 @@ library
       Hyperion.Scheduler.FileService.FileSender
       Hyperion.Scheduler.FileService.NodeLocalFileManager
       Hyperion.Scheduler.FileService.RetryTimeout
+      Hyperion.Scheduler.NodeSupervisor
       Hyperion.Scheduler.PathResolver
+      Hyperion.Scheduler.PathResolver.StorageStrategy
       Hyperion.Scheduler.RemoteUtil
       Hyperion.Scheduler.ReusableWorker
       Hyperion.Scheduler.RunTasks
-      Hyperion.Scheduler.RunTasks.CanRemoteRunTask
       Hyperion.Scheduler.RunTasks.NodeStatus
       Hyperion.Scheduler.RunTasks.ProgressMap
+      Hyperion.Scheduler.RunTasks.RemoteRunTask
+      Hyperion.Scheduler.RunTasks.Report
+      Hyperion.Scheduler.RunTasks.SchedulerStats
       Hyperion.Scheduler.RunTasks.Shared
       Hyperion.Scheduler.RunTasks.TaskDistribution
       Hyperion.Scheduler.RunTasks.TaskPriority
       Hyperion.Scheduler.RunTasks.TChangeNotifier
+      Hyperion.Scheduler.StatKey
       Hyperion.Scheduler.Stats
       Hyperion.Scheduler.Task
+      Hyperion.Scheduler.Task.EstimatedTask
+      Hyperion.Scheduler.Task.EstimatedTaskMap
+      Hyperion.Scheduler.Task.HasConfig
+      Hyperion.Scheduler.Task.IsTask
+      Hyperion.Scheduler.Task.Task
+      Hyperion.Scheduler.Task.TaskLink
+      Hyperion.Scheduler.Task.TaskMap
+      Hyperion.Scheduler.Task.WrappedTask
+      Hyperion.Scheduler.TaskFiles
       Hyperion.Scheduler.TaskGraph
-      Hyperion.Scheduler.TaskInfo
-      Hyperion.Scheduler.TaskKeyFileInfo
-      Hyperion.Scheduler.TaskLink
       Hyperion.Scheduler.TPrioQueue
       Hyperion.Scheduler.Types
       Hyperion.Scheduler.Util
       Hyperion.Scheduler.WorkerPool
   other-modules:
       Paths_hyperion_scheduler
+  c-sources:
+      cbits/task_file_size.c
   hs-source-dirs:
       src
   ghc-options: -Wall -Wcompat -Wincomplete-record-updates -Wincomplete-uni-patterns -Wredundant-constraints -O2 -Wunused-packages -Wno-x-partial -Werror=missing-fields
   build-depends:
       aeson
     , array
+    , async
     , base
     , binary
     , binaryhash
@@ -70,14 +84,115 @@ library
     , extra
     , file-io
     , hyperion
+    , hyperion-util
     , min-max-pqueue
     , monoidal-containers
     , mtl
+    , network
+    , network-transport
+    , os-string
     , pqueue
-    , rusage
+    , process
     , stm
+    , store
     , strict-concurrency
     , text
     , time
+    , unix
     , vector
+  default-language: GHC2021
+
+executable hyperion-scheduler-file-transfer
+  main-is: Main.hs
+  other-modules:
+      Paths_hyperion_scheduler
+  hs-source-dirs:
+      test/file-transfer
+  ghc-options: -Wall -Wcompat -Wincomplete-record-updates -Wincomplete-uni-patterns -Wredundant-constraints -O2 -Wunused-packages -Wno-x-partial -Werror=missing-fields -threaded -rtsopts
+  build-depends:
+      base
+    , binary
+    , distributed-process
+    , hyperion
+    , hyperion-scheduler
+    , time
+  default-language: GHC2021
+
+executable hyperion-scheduler-stats
+  main-is: Main.hs
+  other-modules:
+      Paths_hyperion_scheduler
+  hs-source-dirs:
+      app/stats
+  ghc-options: -Wall -Wcompat -Wincomplete-record-updates -Wincomplete-uni-patterns -Wredundant-constraints -O2 -Wunused-packages -Wno-x-partial -Werror=missing-fields -threaded -rtsopts
+  build-depends:
+      base
+    , hyperion
+    , hyperion-scheduler
+    , optparse-applicative
+  default-language: GHC2021
+
+executable hyperion-scheduler-test
+  main-is: Main.hs
+  other-modules:
+      Hyperion.Scheduler.Test.Config
+      Hyperion.Scheduler.Test.LinearTransform
+      Paths_hyperion_scheduler
+  hs-source-dirs:
+      test/src
+  ghc-options: -Wall -Wcompat -Wincomplete-record-updates -Wincomplete-uni-patterns -Wredundant-constraints -O2 -Wunused-packages -Wno-x-partial -Werror=missing-fields -threaded -rtsopts -with-rtsopts=-N
+  build-depends:
+      aeson
+    , base
+    , binary
+    , bootstrap-build
+    , concurrent-output
+    , directory
+    , hyperion
+    , hyperion-scheduler
+    , matrix
+    , mtl
+    , optparse-applicative
+    , process
+    , time
+    , vector
+  default-language: GHC2021
+
+test-suite hyperion-scheduler-unit-test
+  type: exitcode-stdio-1.0
+  main-is: Main.hs
+  other-modules:
+      Hyperion.Scheduler.Test.ComputeValueTest
+      Hyperion.Scheduler.Test.Counted
+      Hyperion.Scheduler.Test.EstimateTest
+      Hyperion.Scheduler.Test.InputSummaryTest
+      Hyperion.Scheduler.Test.MirrorTest
+      Hyperion.Scheduler.Test.RecordsFileTest
+      Hyperion.Scheduler.Test.RunUntilTest
+      Hyperion.Scheduler.Test.StorageStrategyTest
+      Hyperion.Scheduler.Test.StoreFileTest
+      Hyperion.Scheduler.Test.TaskFilesTest
+      Hyperion.Scheduler.Test.TaskMapTest
+      Hyperion.Scheduler.Test.TaskPriorityTest
+      Hyperion.Scheduler.Test.WriteFileAtomicTest
+      Paths_hyperion_scheduler
+  hs-source-dirs:
+      test/unit
+  ghc-options: -Wall -Wcompat -Wincomplete-record-updates -Wincomplete-uni-patterns -Wredundant-constraints -O2 -Wunused-packages -Wno-x-partial -Werror=missing-fields -threaded
+  build-depends:
+      aeson
+    , base
+    , binary
+    , bootstrap-build
+    , bytestring
+    , containers
+    , directory
+    , exceptions
+    , filepath
+    , hyperion
+    , hyperion-scheduler
+    , hyperion-util
+    , store
+    , text
+    , time
   default-language: GHC2021

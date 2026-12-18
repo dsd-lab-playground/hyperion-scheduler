@@ -7,33 +7,37 @@
 
 module Hyperion.Scheduler.RunTasks.TaskDistribution where
 
-import Data.List                          qualified as List
-import Data.Map.Strict                    (Map)
-import Data.Map.Strict                    qualified as Map
-import Data.Maybe                         (mapMaybe)
-import Data.MinMaxQueue                   qualified as MinMaxQueue
-import Data.Ord                           (Down (..))
-import Data.Set                           (Set)
-import Data.Set                           qualified as Set
-import Data.Time.Clock                    (NominalDiffTime)
-import Hyperion.Scheduler.Config          (Config)
-import Hyperion.Scheduler.FilePath        (VirtualFilePath, isNodeLocal)
-import Hyperion.Scheduler.TaskInfo        (HasTaskInfo, RunStage (..),
-                                           taskInputs, taskMaxThreads,
-                                           taskMemoryCapped, taskMinThreads,
-                                           taskOutputs, taskRuntime)
-import Hyperion.Scheduler.TaskKeyFileInfo (TaskKeyFileInfo (..))
-import Hyperion.Scheduler.Types           (FileSize, Node (..), NumCPUs)
+import Data.List                             qualified as List
+import Data.Map.Strict                       (Map)
+import Data.Map.Strict                       qualified as Map
+import Data.Maybe                            (mapMaybe)
+import Data.MinMaxQueue                      qualified as MinMaxQueue
+import Data.Ord                              (Down (..))
+import Data.Set                              (Set)
+import Data.Set                              qualified as Set
+import Data.Text                             (Text)
+import Data.Time.Clock                       (NominalDiffTime)
+import Hyperion.Scheduler.Config             (Config)
+import Hyperion.Scheduler.FilePath           (VirtualFilePath, isNodeLocal)
+import Hyperion.Scheduler.StatKey            (SizedTaskFile (..))
+import Hyperion.Scheduler.Task.EstimatedTask (EstimatedTask, taskInputs,
+                                              taskMemoryCapped,
+                                              taskMemoryEstimate, taskOutputs,
+                                              taskRuntimeEstimate)
+import Hyperion.Scheduler.Task.IsTask        (IsTask (..), RunStage (..), Tag,
+                                              taskOutputPaths)
+import Hyperion.Scheduler.Types              (FileSize, Node (..), NumCPUs,
+                                              schedulingEstimate)
 
 type CPUAllocation a = Map a NumCPUs
 
-allocCompletionTime :: HasTaskInfo a => CPUAllocation a -> NominalDiffTime
+allocCompletionTime :: CPUAllocation (EstimatedTask a) -> NominalDiffTime
 allocCompletionTime alloc
   | Map.null alloc = 0
   | otherwise = maximum $
-    [taskRuntime task threads | (task, threads) <- Map.toList alloc]
+    [taskRuntimeEstimate task threads | (task, threads) <- Map.toList alloc]
 
-basicValidAllocation :: HasTaskInfo a => RunStage -> NumCPUs -> [a] -> [(a, NumCPUs)]
+basicValidAllocation :: IsTask a => RunStage -> NumCPUs -> [a] -> [(a, NumCPUs)]
 basicValidAllocation stage totalCpus tasks = allocNoExcess
   where
     -- Minimum number of threads for each task
@@ -63,21 +67,157 @@ basicValidAllocation stage totalCpus tasks = allocNoExcess
 --
 -- NB: This function is only well-defined when 'totalCpus' is between
 -- total sum of 'minThreads' and the total sum of 'maxThreads'.
-allocateCpusToTasks :: forall a . (Ord a, HasTaskInfo a) => RunStage -> NumCPUs -> [a] -> CPUAllocation a
+allocateCpusToTasks
+  :: forall a . IsTask a
+  => RunStage
+  -> NumCPUs
+  -> [EstimatedTask a]
+  -> CPUAllocation (EstimatedTask a)
 allocateCpusToTasks stage totalCpus tasks =
   let (fastTasks, normalTasks, slowTasks) = refineAllocation stage (basicValidAllocation stage totalCpus tasks)
   in Map.fromList $ fastTasks <> normalTasks <> slowTasks
 
 -- Total size for all node-local input and output files of a task.
-taskLocalFileSizeMap :: HasTaskInfo a => Config -> a -> Map VirtualFilePath FileSize
+taskLocalFileSizeMap
+  :: Config -> EstimatedTask a -> Map VirtualFilePath FileSize
 taskLocalFileSizeMap config t =
   Map.fromList $
-  map (\fileInfo -> (fileInfo.path, fileInfo.fileSize)) $
+  map (\fileInfo -> (fileInfo.path, schedulingEstimate fileInfo.fileSize)) $
   Set.toList $
   Set.filter (isNodeLocal config . (.path)) $
   Set.union (taskInputs t) (taskOutputs t)
 
-canHandleTask :: HasTaskInfo a => Config -> a -> (Node, CPUAllocation a) -> Bool
+-- | Why no node could run a task even when that node is otherwise empty.
+data Unschedulable
+  = ExceedsNodeMemory
+  | ExceedsNodeLocalStorage
+  deriving (Eq, Ord, Show, Enum, Bounded)
+
+describeUnschedulable :: Unschedulable -> Text
+describeUnschedulable = \case
+  ExceedsNodeMemory ->
+    "estimate more memory than any node has. The estimate is capped at the \
+    \node's memory so the task still runs, but that cap is a guess and the \
+    \task may be killed for running out of memory"
+  ExceedsNodeLocalStorage ->
+    "need more node-local storage than any node has, so no node can ever \
+    \accept them and the run will stall"
+
+-- | Tasks that no node could run on its own, reported before the run starts so
+-- that the cause is named rather than inferred from a stall. Deduplicated, so
+-- there is one entry per task type rather than per task.
+--
+-- Only 'ExceedsNodeLocalStorage' actually prevents allocation, and it is an
+-- estimate, so it is a warning. 'canHandleTask' caps memory at the node's own,
+-- so an oversized memory estimate is scheduled regardless; it is reported
+-- because that cap is optimistic, not because it blocks. A task whose minimum
+-- threads exceed every node's CPUs is exact and can never start: that is an
+-- error before the run ('tasksExceedingNodeCpus').
+unschedulableTaskTags
+  :: IsTask a
+  => Config
+  -> [Node]
+  -> [EstimatedTask a]
+  -> Map Unschedulable (Set (Maybe Tag))
+unschedulableTaskTags config nodes tasks = case nodes of
+  [] -> Map.empty
+  _  -> Map.fromListWith Set.union
+    [ (reason, Set.singleton (taskTag t))
+    | t <- tasks
+    , reason <- reasonsFor t
+    ]
+  where
+    largestMemory       = maximum $ map (.memory) nodes
+    largestLocalStorage = maximum $ map (.localStorageSize) nodes
+
+    reasonsFor t = concat
+      [ [ExceedsNodeMemory | taskMemoryEstimate t > largestMemory]
+      , [ExceedsNodeLocalStorage | localStorageNeededBy t > largestLocalStorage]
+      ]
+
+    localStorageNeededBy t = sum $ Map.elems $ taskLocalFileSizeMap config t
+
+-- | Tasks that no node can ever start, because their minimum threads exceed
+-- every node's CPUs at each stage they may run at, with that minimum. A task
+-- with no dependencies may start at 'InitialRun' (the initial allocation) or
+-- from the queue ('InProgressRun'); any other task only from the queue. The
+-- job's nodes are fixed for the run, so such a task would leave the run
+-- stalled for good (bfss#1008: a local job's one CPU against a minimum of 4).
+-- Failing is preferred to capping the threads, as memory is capped: a task's
+-- minimum threads may be what its computation needs, not an estimate.
+tasksExceedingNodeCpus
+  :: IsTask a
+  => [Node]
+  -> (a -> Bool)
+  -- ^ Whether the task has no dependencies
+  -> [a]
+  -> [(a, NumCPUs)]
+tasksExceedingNodeCpus nodes isIndependent tasks = case nodes of
+  [] -> []
+  _  ->
+    [ (t, if isIndependent t then min queued initial else queued)
+    | t <- tasks
+    , let queued  = taskMinThreads InProgressRun t
+          initial = taskMinThreads InitialRun t
+    , queued > largestCpus
+    , not (isIndependent t) || initial > largestCpus
+    ]
+  where
+    largestCpus = maximum $ map (.cpus) nodes
+
+-- | The error for 'tasksExceedingNodeCpus': each task type once, with how many
+-- tasks it has, their largest minimum and one task's outputs.
+describeTasksExceedingNodeCpus :: IsTask a => [Node] -> [(a, NumCPUs)] -> String
+describeTasksExceedingNodeCpus nodes tooBig = concat
+  [ "Tasks need more threads than any node has CPUs, so no node can ever start \
+    \them and the run would stall. The job's nodes have at most "
+  , show (maximum (0 : map (.cpus) nodes))
+  , " CPUs (a local job has jobNodeCpus). By tag: "
+  , List.intercalate "; "
+    [ concat
+      [ maybe "untagged" show tag, ": ", show (length group), " task(s), minThreads up to "
+      , show (maximum (map snd group)), ", e.g. outputs "
+      , show (Set.toList (taskOutputPaths t0))
+      ]
+    | (tag, group@((t0, _) : _)) <- Map.toList $ Map.fromListWith (flip (++))
+        [ (taskTag t, [(t, n)]) | (t, n) <- tooBig ]
+    ]
+  ]
+
+-- | Why the task at the head of the queue cannot start on any node, for the
+-- "All nodes are stalling" error. A node stalls only while it runs nothing, so
+-- each node's whole CPUs and memory are free; what the node-local files it
+-- keeps leave of its storage is the file service's, not known here.
+describeStalledTask :: IsTask a => Config -> [Node] -> EstimatedTask a -> String
+describeStalledTask config nodes t = concat
+  [ "The task at the head of the queue: tag ", maybe "untagged" show (taskTag t)
+  , ", outputs ", show (Set.toList (taskOutputPaths t))
+  , ". It needs minThreads ", show (taskMinThreads InProgressRun t)
+  , ", memory ", show (taskMemoryEstimate t)
+  , " (estimate), node-local storage ", show localNeed
+  , " (estimate, inputs and outputs). Nodes (all idle): "
+  , List.intercalate "; " (map describeNode nodes)
+  ]
+  where
+    localNeed = sum $ Map.elems $ taskLocalFileSizeMap config t
+    describeNode node = concat
+      [ show node.address, ": ", show node.cpus, " CPUs, memory ", show node.memory
+      , ", node-local storage ", show node.localStorageSize
+      , case blockers node of
+          [] -> " (fits when empty: its node-local storage is held by kept files)"
+          bs -> " (" <> List.intercalate ", " bs <> ")"
+      ]
+    blockers node = concat
+      [ ["too few CPUs" | taskMinThreads InProgressRun t > node.cpus]
+      , ["too little node-local storage" | localNeed > node.localStorageSize]
+      ]
+
+canHandleTask
+  :: IsTask a
+  => Config
+  -> EstimatedTask a
+  -> (Node, CPUAllocation (EstimatedTask a))
+  -> Bool
 canHandleTask config task (node, nodeAlloc) =
   total (taskMemoryCapped node.memory) <= node.memory &&
   total (taskMinThreads InitialRun)    <= node.cpus &&
@@ -96,8 +236,8 @@ canHandleTask config task (node, nodeAlloc) =
       Map.unionsWith (+) $
       map (taskLocalFileSizeMap config) thisAndNodeTasks
 
-getRuntime :: HasTaskInfo a => (a, NumCPUs) -> NominalDiffTime
-getRuntime = uncurry taskRuntime
+getRuntime :: (EstimatedTask a, NumCPUs) -> NominalDiffTime
+getRuntime (t, threads) = taskRuntimeEstimate t threads
 
 -- Now we iteratively refine the allocation by taking 1 CPU from
 -- the fastest task and giving it to the slowest, until we no
@@ -121,10 +261,13 @@ getRuntime = uncurry taskRuntime
 --                   immediatey, since they will likely be a
 --                   bottleneck.
 refineAllocation
-  :: HasTaskInfo a
+  :: IsTask a
   => RunStage
-  -> [(a, NumCPUs)]
-  -> ([(a, NumCPUs)], [(a, NumCPUs)], [(a, NumCPUs)])
+  -> [(EstimatedTask a, NumCPUs)]
+  -> ( [(EstimatedTask a, NumCPUs)]
+     , [(EstimatedTask a, NumCPUs)]
+     , [(EstimatedTask a, NumCPUs)]
+     )
 refineAllocation stage allocInit = go queueInit [] [] []
   where
     queueInit = MinMaxQueue.fromListWith getRuntime allocInit
@@ -190,19 +333,22 @@ refineAllocation stage allocInit = go queueInit [] [] []
 -- finish. If we don't take that strategy, then we probably shouldn't
 -- re-compute the completion time every round.
 distributeTasksToNodes
-  :: forall a k . (HasTaskInfo a, Ord a, Ord k)
+  :: forall a k . (IsTask a, Ord k)
   => Config
   -> [Node]
-  -> Set a
-  -> (a -> k)
-  -> (Map Node (CPUAllocation a), [a])
+  -> Set (EstimatedTask a)
+  -> (EstimatedTask a -> k)
+  -> (Map Node (CPUAllocation (EstimatedTask a)), [EstimatedTask a])
 distributeTasksToNodes config nodes taskSet taskPriority =
   go sortedTaskList (Map.fromList [(n, Map.empty) | n <- nodes])
   where
     -- Sort from largest to lowest priority
     sortedTaskList = List.sortOn (Down . taskPriority) $ Set.toList taskSet
 
-    go :: [a] -> Map Node (CPUAllocation a) -> (Map Node (CPUAllocation a), [a])
+    go
+      :: [EstimatedTask a]
+      -> Map Node (CPUAllocation (EstimatedTask a))
+      -> (Map Node (CPUAllocation (EstimatedTask a)), [EstimatedTask a])
     go []                assignments = (assignments, [])
     go ts@(task : tasks) assignments =
       let
@@ -273,9 +419,9 @@ differences :: Num a => [a] -> [a]
 differences xs = zipWith (-) xs (drop 1 xs)
 
 integrateAlloc
-  :: (HasTaskInfo a, Real b)
+  :: Real b
   => (NumCPUs -> b)
-  -> CPUAllocation a
+  -> CPUAllocation (EstimatedTask a)
   -> NominalDiffTime
 integrateAlloc f alloc = sum $ zipWith (*) times weights
   where
@@ -284,7 +430,8 @@ integrateAlloc f alloc = sum $ zipWith (*) times weights
     weights = map (realToFrac . f) usedCpuCounts
     times = differences (map getRuntime sortedTasks <> [0])
 
-allocScore :: HasTaskInfo a => Double -> Node -> CPUAllocation a -> NominalDiffTime
+allocScore
+  :: Double -> Node -> CPUAllocation (EstimatedTask a) -> NominalDiffTime
 allocScore e0 node = integrateAlloc integrand
   where
     totalCpus = fromIntegral node.cpus
@@ -305,13 +452,13 @@ allocScore e0 node = integrateAlloc integrand
 -- finish. If we don't take that strategy, then we probably shouldn't
 -- re-compute the completion time every round.
 distributeTasksToNodesWithScores
-  :: forall a k . (HasTaskInfo a, Ord a, Ord k)
+  :: forall a k . (IsTask a, Ord k)
   => Double
   -> Config
   -> [Node]
-  -> Set a
-  -> (a -> k)
-  -> (Map Node (CPUAllocation a), [a])
+  -> Set (EstimatedTask a)
+  -> (EstimatedTask a -> k)
+  -> (Map Node (CPUAllocation (EstimatedTask a)), [EstimatedTask a])
 distributeTasksToNodesWithScores e0 config nodes taskSet taskPriority =
   case (sortedTaskList, nodes) of
     ([], _)     -> (Map.empty, [])
@@ -331,7 +478,10 @@ distributeTasksToNodesWithScores e0 config nodes taskSet taskPriority =
     -- Sort from largest to lowest priority
     sortedTaskList = List.sortOn (Down . taskPriority) $ Set.toList taskSet
 
-    taskIncreasesScore :: a -> (Node, CPUAllocation a) -> Maybe (Node, CPUAllocation a)
+    taskIncreasesScore
+      :: EstimatedTask a
+      -> (Node, CPUAllocation (EstimatedTask a))
+      -> Maybe (Node, CPUAllocation (EstimatedTask a))
     taskIncreasesScore task (node, oldAlloc) =
       -- We want to fill all CPUs even if it doesn't increase the score.
       if newMaxTotalCpus <= node.cpus || newScore > oldScore
@@ -344,7 +494,10 @@ distributeTasksToNodesWithScores e0 config nodes taskSet taskPriority =
         -- Max number of CPUs that can be filled with the new allocation
         newMaxTotalCpus = sum $ map (taskMaxThreads InitialRun) $ Map.keys newAlloc
 
-    bestNodeForTask :: a -> Map Node (CPUAllocation a) -> Maybe (Node, CPUAllocation a)
+    bestNodeForTask
+      :: EstimatedTask a
+      -> Map Node (CPUAllocation (EstimatedTask a))
+      -> Maybe (Node, CPUAllocation (EstimatedTask a))
     bestNodeForTask task assignments = case goodNodes of
       newNodeAlloc : _ -> Just newNodeAlloc
       []               -> Nothing
@@ -355,7 +508,10 @@ distributeTasksToNodesWithScores e0 config nodes taskSet taskPriority =
           filter (canHandleTask config task) $
           Map.toList assignments
 
-    go :: [a] -> Map Node (CPUAllocation a) -> (Map Node (CPUAllocation a), [a])
+    go
+      :: [EstimatedTask a]
+      -> Map Node (CPUAllocation (EstimatedTask a))
+      -> (Map Node (CPUAllocation (EstimatedTask a)), [EstimatedTask a])
     go []                assignments = (assignments, [])
     go ts@(task : tasks) assignments
       | Just (node, newAlloc) <- bestNodeForTask task assignments =

@@ -9,20 +9,23 @@ module Hyperion.Scheduler.RunTasks.TaskPriority
   ( TaskPriority
   , taskPriority
   , mkTaskPriorityHelper
+  , CriticalPathPriority (..)
+  , criticalPathPriorities
   )
 where
 
-import Data.Array                   qualified as Array
-import Data.Graph                   qualified as Graph
-import Data.IntMap.Strict           (IntMap)
-import Data.IntMap.Strict           qualified as IntMap
-import Data.Time.Clock              (NominalDiffTime)
-import Hyperion.Scheduler.TaskGraph (TaskGraph, taskToVertex, vertexToTask)
-import Hyperion.Scheduler.TaskGraph qualified as TaskGraph
-import Hyperion.Scheduler.TaskInfo  (HasTaskInfo, RunStage (..),
-                                     defaultTaskPriority, taskMaxThreads,
-                                     taskMemory, taskMinThreads, taskRuntime)
-import Hyperion.Scheduler.Types     (MemorySize (..), Node (..))
+import Data.Array                            qualified as Array
+import Data.Graph                            qualified as Graph
+import Data.IntMap.Strict                    (IntMap)
+import Data.IntMap.Strict                    qualified as IntMap
+import Data.Time.Clock                       (NominalDiffTime)
+import Hyperion.Scheduler.Task.EstimatedTask (EstimatedTask, taskMemoryEstimate,
+                                              taskRuntimeEstimate)
+import Hyperion.Scheduler.Task.IsTask        (IsTask (..), RunStage (..))
+import Hyperion.Scheduler.TaskGraph          (TaskGraph, taskToVertex,
+                                              vertexToTask)
+import Hyperion.Scheduler.TaskGraph          qualified as TaskGraph
+import Hyperion.Scheduler.Types              (MemorySize (..), Node (..))
 
 
 -- CriticalPathPriority prioritizes the critical path of a task graph (the slowest dependency chain).
@@ -74,7 +77,11 @@ type TaskPriority = (Int, CriticalPathPriority, MemorySize)
 -- Extra data used to compute task priority
 type TaskPriorityHelper a = (TaskGraph a, IntMap CriticalPathPriority)
 
-mkTaskPriorityHelper :: (HasTaskInfo a) => [Node] -> TaskGraph a -> TaskPriorityHelper a
+mkTaskPriorityHelper
+  :: (IsTask a)
+  => [Node]
+  -> TaskGraph (EstimatedTask a)
+  -> TaskPriorityHelper (EstimatedTask a)
 mkTaskPriorityHelper [] _    = error "Empty node list"
 -- NB: here we assume that all nodes have the same memory and numCPUs (which is true in practice).
 -- If not, we should maybe construct an "average node".
@@ -97,7 +104,7 @@ mkTaskPriorityHelper (node:_) taskGraph = (taskGraph, criticalPathPriorityMap) w
         -- Task runtime depends on number of CPUs.
         -- We don't know it in advance, so we try to come up with a realistic estimate.
         t = vertexToTask taskGraph v
-        ownRuntime = taskRuntime t expectedNumCpus
+        ownRuntime = taskRuntimeEstimate t expectedNumCpus
         expectedNumCpus =
           if minCpus == maxCpus then
             minCpus
@@ -107,12 +114,19 @@ mkTaskPriorityHelper (node:_) taskGraph = (taskGraph, criticalPathPriorityMap) w
         maxCpus = min node.cpus $ taskMaxThreads runStage t
         runStage = if null deps then InitialRun else InProgressRun
         -- A fraction of node CPUs proportional to task memory.
-        cpusFromMem = round $ (fromIntegral $ node.cpus * fromIntegral (taskMemory t) :: Double) / fromIntegral node.memory
+        cpusFromMem = round $ (fromIntegral $ node.cpus * fromIntegral (taskMemoryEstimate t) :: Double) / fromIntegral node.memory
 
   criticalPathPriorityMap :: IntMap CriticalPathPriority
-  criticalPathPriorityMap = IntMap.map (CriticalPathPriority . reverse) $
+  criticalPathPriorityMap =
+    criticalPathPriorities taskGraph.dependencyGraph taskGraph.revDependencyGraph criticalPathTimeMap
+
+-- | Each task's 'CriticalPathPriority' (see above), from the dependency graph, the reverse dependency graph and each task's
+-- critical path time: the maximal priority of its reverse dependencies, with its own critical path time appended.
+criticalPathPriorities :: Graph.Graph -> Graph.Graph -> IntMap NominalDiffTime -> IntMap CriticalPathPriority
+criticalPathPriorities dependencyGraph revDependencyGraph criticalPathTimeMap =
+  IntMap.map (CriticalPathPriority . reverse) $
     -- Accumulate lists of critical path priorities starting from the latest tasks.
-    go (Graph.topSort taskGraph.dependencyGraph) IntMap.empty
+    go (Graph.topSort dependencyGraph) IntMap.empty
     where
       go [] m = m
       go (v:vs) m = go vs m' where
@@ -123,10 +137,18 @@ mkTaskPriorityHelper (node:_) taskGraph = (taskGraph, criticalPathPriorityMap) w
         -- TODO: is it important? Shall we use Data.Sequence instead?
         criticalTimes = ownCriticalTime : revDepsCriticalTimes
         ownCriticalTime = criticalPathTimeMap IntMap.! v
-        revDeps = taskGraph.revDependencyGraph Array.! v
-        revDepsCriticalTimes = foldr max [] $ map (m IntMap.! ) revDeps
+        revDeps = revDependencyGraph Array.! v
+        -- The lists in m are stored own time first, so the maximal priority (compared from the root down, as
+        -- 'CriticalPathPriority' is) is the maximum of the reversed lists, not of the stored ones. Comparing the stored
+        -- lists picked the reverse dependency with the largest own time instead (bootstrap-compute #1345).
+        revDepsCriticalTimes = foldr maxRootFirst [] $ map (m IntMap.! ) revDeps
+        maxRootFirst a b = if reverse a >= reverse b then a else b
 
-taskPriority :: (HasTaskInfo a, Ord a) => TaskPriorityHelper a -> a -> TaskPriority
-taskPriority (taskGraph, criticalPathPriorityMap) t = (defaultTaskPriority t, criticalPathPriority, taskMemory t) where
+taskPriority
+  :: IsTask a
+  => TaskPriorityHelper (EstimatedTask a)
+  -> EstimatedTask a
+  -> TaskPriority
+taskPriority (taskGraph, criticalPathPriorityMap) t = (taskDefaultPriority t, criticalPathPriority, taskMemoryEstimate t) where
   v = taskToVertex taskGraph t
   criticalPathPriority = criticalPathPriorityMap IntMap.! v

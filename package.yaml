@@ -1,8 +1,8 @@
 name: hyperion-scheduler
-version: '0.2.0.0'
+version: '0.3.0.0'
 author:
-  - Vasiliy Dommes
-  - David Simmons-Duffin
+- Vasiliy Dommes
+- David Simmons-Duffin
 maintainer: vasdommes@gmail.com
 license: MIT
 language: GHC2021
@@ -20,9 +20,12 @@ ghc-options:
 
 library:
   source-dirs: src
+  c-sources:
+  - cbits/task_file_size.c
   dependencies:
   - aeson
   - array
+  - async
   - base
   - binary
   - binaryhash
@@ -41,13 +44,90 @@ library:
   - extra
   - file-io
   - hyperion
+  - hyperion-util
   - min-max-pqueue
   - monoidal-containers
   - mtl
+  - network
+  - network-transport
+  - os-string
   - pqueue
-  - rusage
+  - process
   - stm
+  - store
   - strict-concurrency
   - text
   - time
+  - unix
   - vector
+
+executables:
+  hyperion-scheduler-stats:
+    main: Main.hs
+    source-dirs: app/stats
+    dependencies:
+    - base
+    - hyperion
+    - hyperion-scheduler
+    - optparse-applicative
+    ghc-options:
+    - -threaded
+    - -rtsopts
+  hyperion-scheduler-test:
+    main: Main.hs
+    source-dirs: test/src
+    dependencies:
+    - aeson
+    - base
+    - binary
+    - bootstrap-build
+    - concurrent-output
+    - directory
+    - hyperion
+    - hyperion-scheduler
+    - matrix
+    - mtl
+    - optparse-applicative
+    - process
+    - time
+    - vector
+    ghc-options:
+    - -threaded
+    - -rtsopts
+    - -with-rtsopts=-N
+
+  hyperion-scheduler-file-transfer:
+    main: Main.hs
+    source-dirs: test/file-transfer
+    dependencies:
+    - base
+    - binary
+    - distributed-process
+    - hyperion
+    - hyperion-scheduler
+    - time
+    ghc-options:
+    - -threaded
+    - -rtsopts
+
+tests:
+  hyperion-scheduler-unit-test:
+    main: Main.hs
+    source-dirs: test/unit
+    dependencies:
+    - aeson
+    - base
+    - binary
+    - bootstrap-build
+    - bytestring
+    - containers
+    - directory
+    - exceptions
+    - filepath
+    - hyperion
+    - hyperion-scheduler
+    - hyperion-util
+    - store
+    - text
+    - time
+    ghc-options: -threaded

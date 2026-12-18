@@ -3,6 +3,7 @@
 {-# LANGUAGE DerivingStrategies         #-}
 {-# LANGUAGE DuplicateRecordFields      #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
+{-# LANGUAGE LambdaCase                 #-}
 {-# LANGUAGE OverloadedRecordDot        #-}
 {-# LANGUAGE OverloadedStrings          #-}
 {-# LANGUAGE RankNTypes                 #-}
@@ -14,10 +15,17 @@
 -- - fetchFiles: fetch (Set NodeLocalFilePath) from other nodes to the local storage.
 -- - deleteFile: delete NodeLocalFilePath from the local storage.
 -- - reserveFiles: reserve space for files to be fetched or created.
+-- - reserveFilesAndIncrementUsages: reserveFiles, then (on success) incrementActiveUsages, in one request.
 -- - registerFiles: register existing file sizes (e.g. created locally by some task).
 -- - incrementActiveUsages: Mark files as currently used (e.g. input files for a task that will be submitted).
 -- - decrementActiveUsages: Decrement usage count (e.g. when a task finished).
 -- Fetched files with ActiveUsages = 0 can be deleted to free up space.
+--
+-- bootstrap-compute #1808: with a mirror ('localMirror', the config's 'Hyperion.Scheduler.Config.localMirror'), the manager
+-- also keeps a copy of each file a task created on its node in the mirror, on the shared filesystem: one thread per node
+-- ('mirrorLoop') copies the files registered by 'registerFiles' and deletes the copies of the files 'deleteFiles' deletes, in
+-- the order asked, so a copy never outlives the delete of its file. A copy is written under a temporary name and renamed, so a
+-- cut copy is never taken for a finished one. 'fetchFiles' copies a 'MirroredFilePath' from the mirror onto the node.
 --
 -- Usage:
 -- withNodeLocalFileManager node loop where
@@ -32,15 +40,22 @@
 module Hyperion.Scheduler.FileService.NodeLocalFileManager
   ( NodeLocalFileManager (..)
   , NodeLocalFileManagers (..)
+  , fileManagerProcesses
   , NodeLocalFileManagerConfig (..)
   , Response(..)
   , withNodeLocalFileManagers
   , fetchFiles
   , deleteFiles
   , reserveFiles
+  , reserveFilesAndIncrementUsages
   , registerFiles
   , incrementActiveUsages
   , decrementActiveUsages
+    -- * bootstrap-compute #1808: the mirror's file operations, for tests
+  , MirrorRequest (..)
+  , mirrorRequestIO
+  , restoreFile
+  , DownloadFileResult (..)
   ) where
 
 import Control.Concurrent                          (threadDelay)
@@ -50,9 +65,11 @@ import Control.Concurrent.STM                      (STM, TQueue, TVar,
                                                     newTVarIO, readTQueue,
                                                     readTVar, readTVarIO, retry,
                                                     writeTQueue, writeTVar)
-import Control.Distributed.Process                 (ProcessId, SendPort,
-                                                    getSelfNode, getSelfPid,
-                                                    link, newChan, receiveChan,
+import Control.Distributed.Process                 (ProcessId,
+                                                    ProcessLinkException (..),
+                                                    SendPort, getSelfNode,
+                                                    getSelfPid, link, newChan,
+                                                    processNodeId, receiveChan,
                                                     sendChan, spawnLocal,
                                                     unlink)
 import Control.Distributed.Process.Async           (AsyncResult (..),
@@ -69,8 +86,8 @@ import Control.Distributed.Process.ManagedProcess  (StatelessHandler,
 import Control.Monad                               (filterM, forM, forever,
                                                     guard, when)
 import Control.Monad.Catch                         (SomeException, bracket,
-                                                    bracket_, finally, try,
-                                                    tryJust)
+                                                    bracket_, catch, finally,
+                                                    try, tryJust)
 import Control.Monad.IO.Class                      (MonadIO, liftIO)
 import Control.Monad.Trans                         (lift)
 import Data.Binary                                 (Binary)
@@ -92,14 +109,17 @@ import Data.Time.Format                            (defaultTimeLocale,
 import Data.Time.LocalTime                         (ZonedTime, getZonedTime,
                                                     zonedTimeToUTC)
 import Data.Typeable                               (Typeable)
+import Data.Word                                   (Word64)
 import GHC.Clock                                   (getMonotonicTimeNSec)
 import GHC.Generics                                (Generic)
 import Hyperion                                    hiding (Service)
 import Hyperion.Log                                qualified as Log
-import Hyperion.OsPath                             (OsPath, normalise)
-import Hyperion.OsString                           (isPrefixOf, toString)
+import Hyperion.OsPath                             (OsPath, takeDirectory)
+import Hyperion.OsString                           (toString)
 import Hyperion.Scheduler.FilePath                 (ClusterFilePath (..),
                                                     VirtualFilePath (..),
+                                                    isUnderLocalStorage,
+                                                    mirrorPathUnder,
                                                     toVirtualFilePath)
 import Hyperion.Scheduler.FileService.FileSender   (FileSender,
                                                     FileSenders (..), TimeStamp)
@@ -110,6 +130,9 @@ import Hyperion.Scheduler.RemoteUtil               (RequestType, ResponseType,
                                                     Service (..),
                                                     StartupResponseType,
                                                     getServiceProcessId,
+                                                    labelMyThread,
+                                                    awaitProcessesEnd,
+                                                    startAllOrNone,
                                                     startRemoteService)
 import Hyperion.Scheduler.ReusableWorker           (ReusableWorker (..),
                                                     getNodeId,
@@ -123,6 +146,7 @@ import Hyperion.Util                               (nominalDiffTimeToMicrosecond
 import System.Directory.OsPath                     qualified as System.Directory
 import System.DiskSpace                            (DiskUsage (..),
                                                     getDiskUsage)
+import Control.Exception                           (IOException)
 import System.IO.Error                             (isDoesNotExistError)
 import Text.Printf                                 qualified as Printf
 
@@ -138,6 +162,12 @@ data NodeLocalFileManager = NodeLocalFileManager
 data NodeLocalFileManagers = NodeLocalFileManagers (Map WorkerAddr NodeLocalFileManager)
   deriving(Generic, Binary)
 
+-- | The managers' processes, named for error messages.
+fileManagerProcesses :: NodeLocalFileManagers -> [(String, ProcessId)]
+fileManagerProcesses (NodeLocalFileManagers managers) =
+  [ ("NodeLocalFileManager on " <> show node, manager.pid)
+  | (node, manager) <- Map.toList managers ]
+
 data NodeLocalFileManagerConfig = MkNodeLocalFileManagerConfig
   { retryPolicy                :: RetryTimeoutPolicy
   -- Limit the number of active Download requests:
@@ -146,20 +176,21 @@ data NodeLocalFileManagerConfig = MkNodeLocalFileManagerConfig
   , localStoragePath           :: OsPath
   , localStorageSize           :: FileSize
   , reportInterval             :: NominalDiffTime
+  , localMirror                :: Maybe OsPath
+    -- ^ bootstrap-compute #1808: the mirror of 'localStoragePath' on the shared filesystem (see the module's header)
   }
   deriving(Generic, Binary, Show)
 
 instance Static (Binary NodeLocalFileManagerConfig) where
   closureDict = static Dict
 
--- TODO this duplicates Util.isNodeLocal
--- Config contains (non-serializable) function isLocalPath,
--- so we cannot reuse it on different node.
 isNodeLocal :: NodeLocalFileManagerConfig -> OsPath -> Bool
-isNodeLocal config path = config.localStoragePath `isPrefixOf` normalise path
+isNodeLocal config = isUnderLocalStorage config.localStoragePath
 
 isNodeLocalV :: NodeLocalFileManagerConfig -> VirtualFilePath -> Bool
-isNodeLocalV config (VirtualFilePath path) = isNodeLocal config path
+isNodeLocalV config = \(VirtualFilePath path) -> isLocal path
+  where
+    isLocal = isNodeLocal config
 
 fetchFiles :: NodeLocalFileManager -> Set ClusterFilePath -> [ReusableWorker] -> Process Response
 fetchFiles manager files workers = do
@@ -167,6 +198,7 @@ fetchFiles manager files workers = do
     node = manager.addr
     needFetch (GlobalFilePath _)          = False
     needFetch (NodeLocalFilePath node' _) = node /= node'
+    needFetch (MirroredFilePath _)        = True
     filteredFiles = Set.filter needFetch files
   if Set.null filteredFiles then
     return $ FetchSuccess 0
@@ -184,6 +216,21 @@ reserveFiles manager fileSizes = do
     return ReserveSuccess
   else
     sendRequestAndGetResponse manager $ Reserve localFiles
+
+-- | (bootstrap-compute #1705) 'reserveFiles' and then, only if the reservation succeeds, 'incrementActiveUsages', as one
+-- request: one round trip to the node's manager instead of two for each task a node loop dispatches (32 ms a task on
+-- Expanse at O(2) nmax 14, #1703). The manager does the two steps one after the other in the same thread, exactly as the
+-- two requests did (the second was sent only after the first's reply), so the file states end the same. Returns the
+-- reservation's response if it did not succeed; otherwise 'ReserveSuccess', or the increment's response if that failed.
+reserveFilesAndIncrementUsages :: NodeLocalFileManager -> Map VirtualFilePath FileSize -> Set VirtualFilePath -> Process Response
+reserveFilesAndIncrementUsages manager fileSizes files = do
+  let
+    localFiles = Map.filterWithKey (\p _ -> isNodeLocalV manager.config p) fileSizes
+    localUsed  = Set.filter (isNodeLocalV manager.config) files
+  if Map.null localFiles && Set.null localUsed then
+    return ReserveSuccess
+  else
+    sendRequestAndGetResponse manager $ ReserveAndIncrementUsages localFiles localUsed
 
 -- Register existing file sizes (e.g. created locally by some task).
 registerFiles :: NodeLocalFileManager -> Map VirtualFilePath FileSize -> Process Response
@@ -222,15 +269,19 @@ withNodeLocalFileManagers
   -> [(WorkerAddr, NodeLocalFileManagerConfig)]
   -> (NodeLocalFileManagers -> Job a)
   -> Job a
-withNodeLocalFileManagers fileSenders nodesConfig = bracket acquire release where
+withNodeLocalFileManagers fileSenders nodesConfig go = bracket acquire release (go . fst) where
   acquire = do
-    managers <- forM nodesConfig $ \(node, config) -> do
-      manager <- startFileManager config fileSenders node
-      return (node, manager)
-    return $ NodeLocalFileManagers $ Map.fromList managers
+    managers <- startAllOrNone
+      (\(node, config) -> do
+        (manager, launching) <- startFileManager config fileSenders node
+        return ((node, manager), launching))
+      (\((_, manager), launching) -> shutdown' manager >> lift (awaitProcessesEnd [launching]))
+      nodesConfig
+    return (NodeLocalFileManagers $ Map.fromList $ map fst managers, map snd managers)
 
-  release (NodeLocalFileManagers managerMap) = do
+  release (NodeLocalFileManagers managerMap, launching) = do
     mapM_ shutdown' $ Map.elems managerMap
+    lift $ awaitProcessesEnd launching
 
   shutdown' manager = lift $ shutdown manager.pid
 
@@ -246,6 +297,8 @@ data Request
   | Delete [VirtualFilePath] (SendPort Response)
   -- Reserve space for files of a certain size (to be fetched or created)
   | Reserve (Map VirtualFilePath FileSize) (SendPort Response)
+  -- (#1705) Reserve, then on success IncrementActiveUsages, in one request
+  | ReserveAndIncrementUsages (Map VirtualFilePath FileSize) (Set VirtualFilePath) (SendPort Response)
   -- Register existing local files (created by some task)
   -- TODO: we can check file sizes by ourselves, but scheduler already has this information.
   | Register (Map VirtualFilePath FileSize) (SendPort Response)
@@ -301,7 +354,7 @@ sendRequestAndGetResponse manager request = do
   cast manager.pid $ request responseSendPort
   receiveChan responseReceivePort
 
-startFileManager :: NodeLocalFileManagerConfig -> FileSenders -> WorkerAddr -> Job NodeLocalFileManager
+startFileManager :: NodeLocalFileManagerConfig -> FileSenders -> WorkerAddr -> Job (NodeLocalFileManager, ProcessId)
 startFileManager config fileSenders node = do
   let
     getClosure startupResponseSendPort =
@@ -310,8 +363,8 @@ startFileManager config fileSenders node = do
       `cAp` cPure fileSenders
       `cAp` cPure startupResponseSendPort
   Log.info "Start remote NodeLocalFileManager" node
-  pid <- startRemoteService @NodeLocalFileManager node getClosure
-  return $ NodeLocalFileManager config node pid
+  (pid, launching) <- startRemoteService @NodeLocalFileManager "NodeLocalFileManager" node getClosure
+  return (NodeLocalFileManager config node pid, launching)
 
 -- Statistics
 
@@ -373,6 +426,14 @@ data Stats = MkStats
   , maxTotalSize        :: !FileSize
   , initialDiskUsage    :: Maybe DiskUsageInfoWithTime
   , maxDiskUsage        :: Maybe DiskUsageInfoWithTime
+    -- bootstrap-compute #1808: the mirror copier ('mirrorLoop'); files restored from the mirror count as fetched
+  , mirrorCopies        :: !Int
+  , mirrorBytes         :: !FileSize
+  , mirrorSkipped       :: !Int               -- files deleted before their copy started
+  , mirrorRemoves       :: !Int
+  , mirrorErrors        :: !Int
+  , mirrorTime          :: !NominalDiffTime   -- time the copier spent copying and deleting
+  , maxMirrorLag        :: !NominalDiffTime   -- longest wait of a request in the copier's queue
   }
   deriving (Generic, Binary)
 
@@ -394,6 +455,13 @@ instance Semigroup Stats where
     , maxTotalSize = max' maxTotalSize
     , initialDiskUsage = earliest' initialDiskUsage
     , maxDiskUsage = max' maxDiskUsage
+    , mirrorCopies = add' mirrorCopies
+    , mirrorBytes = add' mirrorBytes
+    , mirrorSkipped = add' mirrorSkipped
+    , mirrorRemoves = add' mirrorRemoves
+    , mirrorErrors = add' mirrorErrors
+    , mirrorTime = add' mirrorTime
+    , maxMirrorLag = max' maxMirrorLag
     }
     where
       add' :: Num a => (Stats -> a) -> a
@@ -409,7 +477,7 @@ instance Semigroup Stats where
         else dt'
 
 zeroStats :: Stats
-zeroStats = MkStats 0 0 0 0 0 0 0 0 0 0 0 0 0 0 Nothing Nothing
+zeroStats = MkStats 0 0 0 0 0 0 0 0 0 0 0 0 0 0 Nothing Nothing 0 0 0 0 0 0 0
 
 instance Monoid Stats where
   mempty = zeroStats
@@ -440,6 +508,13 @@ statsToText stats = Text.pack $ intercalate endl ("Stats" : items) where
     , showKeyGetVal "Max disk usage" maxDiskUsage
     , showKeyVal "Effective fetch speed, MB/s" fetchSpeedMBs
     , showKeyVal "Effective delete speed, files/s" deleteSpeed
+    , showKeyGetVal "Mirror: files copied" mirrorCopies
+    , showKeyGetVal "Mirror: bytes copied" mirrorBytes
+    , showKeyGetVal "Mirror: files gone before their copy" mirrorSkipped
+    , showKeyGetVal "Mirror: copies deleted" mirrorRemoves
+    , showKeyGetVal "Mirror: errors" mirrorErrors
+    , showKeyGetVal "Mirror: copier's time" mirrorTime
+    , showKeyGetVal "Mirror: longest wait in the copier's queue" maxMirrorLag
     ]
   realFetchSeconds = nominalDiffTimeToSeconds stats.realFetchTime
   -- TODO: we use 1 KB = 1000 B for file sizes, but here 1 KB = 1024 B.
@@ -558,6 +633,10 @@ data State = MkState
   { fileStatesVar :: TVar FileStates
   , statsVar      :: TVar Stats
   , downloadQueue :: TQueue DownloadTask
+  , mirrorQueue   :: TQueue (Word64, MirrorRequest)
+    -- ^ (bootstrap-compute #1808) the mirror copier's requests, with when each was made ('getMonotonicTimeNSec')
+  , mirrorPending :: TVar Int
+    -- ^ requests made and not yet done
   }
 
 initialState :: IO State
@@ -565,7 +644,25 @@ initialState = do
   fileStatesVar' <- liftIO $ newTVarIO emptyFileStates
   statsVar' <- liftIO $ newTVarIO zeroStats
   downloadQueue' <- liftIO newTQueueIO
-  return $ MkState fileStatesVar' statsVar' downloadQueue'
+  mirrorQueue' <- liftIO newTQueueIO
+  mirrorPending' <- liftIO $ newTVarIO 0
+  return $ MkState fileStatesVar' statsVar' downloadQueue' mirrorQueue' mirrorPending'
+
+-- | (bootstrap-compute #1808) What the mirror copier does for a node-local file.
+data MirrorRequest
+  = MirrorCopy OsPath    -- ^ copy the file, which a task created on this node, to the mirror (if it still exists)
+  | MirrorRemove OsPath  -- ^ delete its copy (the run deleted the file)
+  deriving (Show)
+
+-- | Ask the mirror copier for these, after the requests made before. Nothing without a mirror.
+requestMirror :: NodeLocalFileManagerConfig -> State -> [MirrorRequest] -> Process ()
+requestMirror config state requests = case config.localMirror of
+  Nothing -> pure ()
+  Just _  -> liftIO $ do
+    now <- getMonotonicTimeNSec
+    atomically $ do
+      mapM_ (writeTQueue state.mirrorQueue . (now,)) requests
+      modifyTVar' state.mirrorPending (+ length requests)
 
 -- Used internally, will be converted to Response = FetchSuccess | FetchError
 data DownloadFileResult = DownloadSuccess FileSize | DownloadDuplicate FileSize | DownloadError
@@ -816,9 +913,12 @@ deleteFileAndUpdateStats config state file = do
       addToStatsVar state.statsVar $ zeroStats { removeErrors = 1 }
       return FileDeleteError
 
+-- | The files' copies in the mirror are deleted too (bootstrap-compute #1808): this is the run deleting files no task needs any
+-- more. Making room ('tryDeleteUnusedFiles') deletes only the node's fetched copy of a file, and keeps its mirror copy.
 deleteFilesAndUpdateStats :: NodeLocalFileManagerConfig -> State -> [VirtualFilePath] -> Process Response
 deleteFilesAndUpdateStats config state files = do
   responses <- forM files $ deleteFileAndUpdateStats config state
+  requestMirror config state [ MirrorRemove p | VirtualFilePath p <- files ]
   pure $ foldr combine FileDeleted responses
   where
     -- TODO need better response types and combine logic
@@ -1039,14 +1139,18 @@ registerFilesAndUpdateStats config state fileSizeMap = do
 
       fileStates <- readTVar state.fileStatesVar
       let (fileStates', errors) = Map.foldrWithKey' tryRegister (fileStates, Map.empty) fileSizeMap
+          -- bootstrap-compute #1808: the files created by a task on this node, which the mirror copies
+          created = [ p | p <- Map.keys (Map.withoutKeys fileSizeMap (Map.keysSet errors))
+                        , Just (FileCreated, _, _) <- [lookupFileState p fileStates'] ]
       -- Register good files regardless of errors. TODO: is it correct behaviour?
       writeTVar state.fileStatesVar fileStates'
       modifyTVar' state.statsVar (<> zeroStats { maxTotalSize = getTotalSize fileStates' })
       if Map.null errors then
-        return RegisterSuccess
+        return (RegisterSuccess, created)
       else
-        return $ RegisterError $ "Cannot register files: " <> show errors
-  (time, res) <- measureRealTime go
+        return (RegisterError $ "Cannot register files: " <> show errors, created)
+  (time, (res, created)) <- measureRealTime go
+  requestMirror config state [ MirrorCopy p | VirtualFilePath p <- created ]
   addToStatsVar state.statsVar $ zeroStats { parallelTime = time}
   case res of
     RegisterSuccess -> pure () -- Log.info "Registered" (res, time, fileSizeMap)
@@ -1120,7 +1224,13 @@ downloadNodeLoop fileSender config activeDownloadRequestsVar queue = do
 
     doDownload :: TimeStamp -> String -> OsPath -> TWorkerPool -> TVar (Maybe DownloadFileResult) -> Process ()
     doDownload timeStamp description filePath workerPool resVar = do
-      res <- withAnyWorker workerPool $ downloadOnWorker timeStamp description filePath
+      -- A dead ReusableWorker reaches us through the link in withAnyWorker. The waiter on resVar has no other way
+      -- to learn of it, so answer with DownloadError: without this the fetch is never answered and the run hangs silently.
+      res <- withAnyWorker workerPool (downloadOnWorker timeStamp description filePath)
+        `catch` \(ProcessLinkException pid reason) -> do
+          Log.err $ description <> " failed: linked process " <> show pid <> " on " <> show (processNodeId pid)
+            <> " was lost (a ReusableWorker, unless the run is already shutting down): " <> show reason
+          pure DownloadError
       liftIO $ atomically $ writeTVar resVar $ Just res
 
     checkIsLess countVar maybeMaxCount = case maybeMaxCount of
@@ -1162,6 +1272,7 @@ downloadLoop
   -> Process ()
 downloadLoop config (FileSenders senderMap) queue = do
   activeDownloadRequestsVar <- liftIO $ newTVarIO @Int 0
+  activeRestoresVar <- liftIO $ newTVarIO @Int 0
 
   let nodes = Map.keys senderMap
   nodeLoops <- forM nodes $ \node -> do
@@ -1185,12 +1296,91 @@ downloadLoop config (FileSenders senderMap) queue = do
           description = "Fetch " <> show clusterFilePath
           (nodeQueue, _) = nodeLoopMap ! node
         TPrioQueue.write nodeQueue (timeStamp, description, filePath, workerPool, resVar)
+      MirroredFilePath filePath -> case config.localMirror of
+        Nothing -> do
+          Log.err $ "NodeLocalFileManager has no mirror to fetch from, but received " <> show clusterFilePath
+          liftIO $ atomically $ writeTVar resVar $ Just DownloadError
+        Just mirror -> do
+          _ <- spawnLocal $ do
+            res <- liftIO $ bracket_
+              (atomically $ readTVar activeRestoresVar >>= \n -> check (n < maxMirrorRestores) >> writeTVar activeRestoresVar (n + 1))
+              (atomically $ modifyTVar' activeRestoresVar pred)
+              (restoreFile config.localStoragePath mirror filePath)
+            liftIO $ atomically $ writeTVar resVar $ Just res
+          pure ()
+
+-- | (bootstrap-compute #1808) How many files a node copies from the mirror at once. The copies wait for the shared filesystem's
+-- servers, not the node's cores; a resumed run's first tasks ask for many at the same time.
+maxMirrorRestores :: Int
+maxMirrorRestores = 8
+
+-- | (bootstrap-compute #1808) Copy a node-local file's mirror copy into place on this node: under a temporary name in its
+-- folder, renamed when complete ('System.Directory.OsPath.copyFile').
+restoreFile :: OsPath -> OsPath -> OsPath -> IO DownloadFileResult
+restoreFile localStoragePath mirror path = case mirrorPathUnder localStoragePath mirror path of
+  Nothing -> do
+    Log.err $ "restoreFile: not a node-local path: " <> show path
+    pure DownloadError
+  Just source -> do
+    res <- try @_ @IOException $ do
+      System.Directory.createDirectoryIfMissing True (takeDirectory path)
+      System.Directory.copyFile source path
+      System.Directory.getFileSize path
+    case res of
+      Right bytes -> do
+        Log.text $ "Restored from the mirror: " <> Log.showText (bytes, path)
+        pure $ DownloadSuccess (FileSize (fromIntegral bytes))
+      Left e -> do
+        Log.err $ "restoreFile: " <> show (e, source, path)
+        pure DownloadError
+
+-- | (bootstrap-compute #1808) The node's mirror copier: does the requests of 'requestMirror' one after the other, in the order
+-- they were made. A file deleted before its copy starts is not copied; a copy made while its file was being deleted is
+-- deleted by the 'MirrorRemove' that follows it. A failure is logged and counted, not thrown: a file missing from the mirror
+-- only means that a resumed run computes it again.
+mirrorLoop :: NodeLocalFileManagerConfig -> OsPath -> State -> Process ()
+mirrorLoop config mirror state = liftIO $ forever $ do
+  (requested, request) <- atomically $ readTQueue state.mirrorQueue
+  started <- getMonotonicTimeNSec
+  stats <- try @_ @IOException (mirrorRequestIO config.localStoragePath mirror request) >>= \case
+    Right stats -> pure stats
+    Left e -> do
+      Log.err $ "mirrorLoop: " <> show (e, request)
+      pure zeroStats { mirrorErrors = 1 }
+  done <- getMonotonicTimeNSec
+  atomically $ do
+    modifyTVar' state.statsVar (<> stats
+      { mirrorTime = nanos (done - started), maxMirrorLag = nanos (started - requested) })
+    modifyTVar' state.mirrorPending pred
+  where
+    nanos :: Word64 -> NominalDiffTime
+    nanos n = fromIntegral n / 1e9
+
+-- | (bootstrap-compute #1808) One request of the mirror copier ('mirrorLoop'), for the given local storage path and mirror, and
+-- what it adds to the manager's statistics.
+mirrorRequestIO :: OsPath -> OsPath -> MirrorRequest -> IO Stats
+mirrorRequestIO localStoragePath mirror = \case
+  -- a file deleted before (or while) its copy is made is skipped
+  MirrorCopy path -> case inMirror path of
+    Nothing -> pure zeroStats { mirrorErrors = 1 }
+    Just copy -> fmap (either (const zeroStats { mirrorSkipped = 1 }) id) $ tryJust (guard . isDoesNotExistError) $ do
+      bytes <- System.Directory.getFileSize path
+      System.Directory.createDirectoryIfMissing True (takeDirectory copy)
+      System.Directory.copyFile path copy
+      pure zeroStats { mirrorCopies = 1, mirrorBytes = FileSize (fromIntegral bytes) }
+  MirrorRemove path -> case inMirror path of
+    Nothing -> pure zeroStats { mirrorErrors = 1 }
+    Just copy -> either (const zeroStats) (const zeroStats { mirrorRemoves = 1 })
+      <$> tryJust (guard . isDoesNotExistError) (System.Directory.removeFile copy)
+  where
+    inMirror = mirrorPathUnder localStoragePath mirror
 
 -- | NodeLocalFileManager main loop, runs on worker node, listens to requests and processes them asynchronously
 mainLoop :: NodeLocalFileManagerConfig -> FileSenders -> SendPort StartupResponse -> Process ()
 mainLoop config fileSenders startupPort = do
   selfPid <- getSelfPid
   Log.info "Start NodeLocalFileManager" (selfPid, config)
+  labelMyThread "NodeLocalFileManager"
   sendChan startupPort selfPid
 
   state <- liftIO initialState
@@ -1201,6 +1391,8 @@ mainLoop config fileSenders startupPort = do
   activeRegisterRequestCountVar <- liftIO $ newTVarIO @Int 0
 
   _ <- asyncLinked $ task $ downloadLoop config fileSenders state.downloadQueue
+  -- bootstrap-compute #1808
+  mapM_ (\mirror -> asyncLinked $ task $ mirrorLoop config mirror state) config.localMirror
 
   let
     waitUntil :: (a -> Bool) -> STM a -> Process ()
@@ -1259,6 +1451,11 @@ mainLoop config fileSenders startupPort = do
             , stats.maxTotalSize
             , Map.toList $ totalSizeByFileState fileStates
             )
+          -- bootstrap-compute #1808: how far the mirror copier is behind
+          mapM_ (\_ -> do
+            pending <- readTVarIO state.mirrorPending
+            Log.text $ "Mirror (requests pending, files copied, bytes copied, longest wait): " <> Log.showText
+              (pending, stats.mirrorCopies, stats.mirrorBytes, stats.maxMirrorLag)) config.localMirror
 
           -- For the first run, we compare `config.localStorageSize` with actual `diskAvail`.
           -- TODO: shall we also set config.localStorageSize e.g. to 90% of available space?
@@ -1313,6 +1510,18 @@ mainLoop config fileSenders startupPort = do
         Register fileSizeMap responsePort ->
           processRequestAsync activeRegisterRequestCountVar responsePort $
           registerFilesAndUpdateStats config state fileSizeMap
+        ReserveAndIncrementUsages fileSizeMap files responsePort ->
+          processRequestAsync activeReserveRequestCountVar responsePort $ do
+            -- An empty map is not sent to the manager by 'reserveFiles', which answers ReserveSuccess itself; keep that.
+            reserved <- if Map.null fileSizeMap then pure ReserveSuccess
+                        else reserveFilesAndUpdateStats config state fileSizeMap
+            case reserved of
+              ReserveSuccess | not (Set.null files) -> do
+                used <- addUsagesAndUpdateStats (ActiveUsages 1) state files
+                pure $ case used of
+                  ChangeActiveUsagesSuccess -> ReserveSuccess
+                  _                         -> used
+              _ -> pure reserved
         IncrementActiveUsages files responsePort ->
           processRequestAsync activeRegisterRequestCountVar responsePort $
           addUsagesAndUpdateStats (ActiveUsages 1) state files
@@ -1326,6 +1535,12 @@ mainLoop config fileSenders startupPort = do
       Log.info "NodeLocalFileManager: preparing to exit" reason
       Log.text "Waiting for all NodeLocalFileManager tasks to finish..."
       waitForAllRequestsFinish
+      -- bootstrap-compute #1808: what the copier was asked is done before the run ends (at a deadline, the copies of the tasks
+      -- that finished are the next run's head start)
+      pending <- liftIO $ readTVarIO state.mirrorPending
+      when (pending > 0) $ do
+        Log.text $ "Waiting for the mirror copier's " <> Log.showText pending <> " requests..."
+        waitUntil (== 0) (readTVar state.mirrorPending)
       -- Stop timers, it will update stats.realTime etc. upon termination.
       _ <- cancelWait realTimerHandle
       _ <- cancelWait realFetchTimerHandle

@@ -21,20 +21,24 @@
 --     return someResult
 
 module Hyperion.Scheduler.FileService.FileSender
-  ( FileSender
+  ( FileSender (..)
   , FileSenders (..)
+  , fileSenderProcesses
   , FileSenderConfig (..)
   , TimeStamp
   , withFileSenders
   , download
+  -- * For the transfer benchmark (test/file-transfer), which runs a sender without a hyperion Job
+  , fileSenderMainLoop
   ) where
 
 import Control.Concurrent.STM                      (TVar, atomically, check,
                                                     modifyTVar', newTVarIO,
                                                     readTVar, readTVarIO)
-import Control.Distributed.Process                 (ProcessId, ReceivePort,
-                                                    SendPort, getSelfPid, link,
-                                                    newChan, receiveChan,
+import Control.Distributed.Process                 (NodeId (..), ProcessId,
+                                                    ReceivePort, SendPort,
+                                                    getSelfNode, getSelfPid,
+                                                    link, newChan, receiveChan,
                                                     sendChan, unlink)
 import Control.Distributed.Process.Async           (AsyncResult (..),
                                                     asyncLinked, cancelWait,
@@ -47,17 +51,17 @@ import Control.Distributed.Process.ManagedProcess  (StatelessHandler,
                                                     shutdownHandler,
                                                     statelessInit,
                                                     statelessProcess)
-import Control.Monad                               (forM, forever, when)
+import Control.Monad                               (forever, unless, when)
 import Control.Monad.Catch                         (SomeException, bracket,
                                                     bracket_, catch, finally,
                                                     throwM, try)
 import Control.Monad.IO.Class                      (liftIO)
 import Control.Monad.Trans                         (lift)
 import Data.Binary                                 (Binary, Word64)
-import Data.ByteString                             qualified as B
+import Data.ByteString.Char8                       qualified as B8
 import Data.List                                   (intercalate)
-import Data.Map                                    (Map)
-import Data.Map                                    qualified as Map
+import Data.Map.Strict                             (Map)
+import Data.Map.Strict                             qualified as Map
 import Data.Ord                                    (Down (..))
 import Data.Text                                   (Text)
 import Data.Text                                   qualified as Text
@@ -65,6 +69,9 @@ import Data.Time.Clock                             (NominalDiffTime,
                                                     nominalDiffTimeToSeconds)
 import Data.Typeable                               (Typeable)
 import GHC.Generics                                (Generic)
+import Foreign.Marshal.Alloc                       (allocaBytes)
+import Data.Word                                   (Word8)
+import Foreign.Ptr                                 (Ptr, plusPtr)
 import GHC.IO.Handle                               (Handle)
 import Hyperion                                    hiding (Service)
 import Hyperion.Log                                qualified as Log
@@ -72,7 +79,9 @@ import Hyperion.OsPath                             (OsPath, splitFileName,
                                                     takeDirectory)
 import Hyperion.Scheduler.FileService.RetryTimeout (RetryTimeoutPolicy (..),
                                                     runWithRetryTimeout)
-import Hyperion.Scheduler.RemoteUtil               (Service (..),
+import Hyperion.Scheduler.RemoteUtil               (Service (..), labelMyThread,
+                                                    awaitProcessesEnd,
+                                                    startAllOrNone,
                                                     startRemoteService)
 import Hyperion.Scheduler.TPrioQueue               (TPrioQueue (..))
 import Hyperion.Scheduler.TPrioQueue               qualified as TPrioQueue
@@ -83,8 +92,20 @@ import System.Directory.OsPath                     (createDirectoryIfMissing,
                                                     renamePath)
 import System.File.OsPath                          (openBinaryFile,
                                                     openBinaryTempFile)
-import System.IO                                   (IOMode (..), hClose)
+import Network.Socket                              (AddrInfo (..),
+                                                    AddrInfoFlag (..),
+                                                    HostName, NameInfoFlag (..),
+                                                    PortNumber,
+                                                    Socket, SocketType (..),
+                                                    defaultHints, getAddrInfo,
+                                                    openSocket, recvBuf,
+                                                    sendBuf, socketPort)
+import Network.Socket                              qualified as Socket
+import Network.Transport                           (EndPointAddress (..))
+import System.IO                                   (IOMode (..), hClose,
+                                                    hFileSize, hGetBuf, hPutBuf)
 import System.IO.Error                             (isDoesNotExistError)
+import System.Timeout                              qualified as System
 
 -- Public interface
 
@@ -105,18 +126,22 @@ instance Static (Binary FileSenderConfig) where
 
 -- RAII wrapper for starting FileSender on each worker
 withFileSenders :: FileSenderConfig -> [WorkerAddr] -> (FileSenders -> Job a) -> Job a
-withFileSenders config nodes = bracket acquire release where
+withFileSenders config nodes go = bracket acquire release (go . fst) where
 
-  acquire :: Job FileSenders
+  acquire :: Job (FileSenders, [ProcessId])
   acquire = do
-    senders <- forM nodes $ \node -> do
-      sender <- startFileSender config node
-      return (node, sender)
-    return $ FileSenders $ Map.fromList senders
+    senders <- startAllOrNone
+      (\node -> do
+        (sender, launching) <- startFileSender config node
+        return ((node, sender), launching))
+      (\((_, sender), launching) -> lift $ shutdown' sender >> awaitProcessesEnd [launching])
+      nodes
+    return (FileSenders $ Map.fromList $ map fst senders, map snd senders)
 
-  release :: FileSenders -> Job ()
-  release (FileSenders senderMap) = do
+  release :: (FileSenders, [ProcessId]) -> Job ()
+  release (FileSenders senderMap, launching) = do
     mapM_ (lift . shutdown') $ Map.elems senderMap
+    lift $ awaitProcessesEnd launching
 
   shutdown' (FileSender _ pid) = shutdown pid
 
@@ -125,6 +150,11 @@ withFileSenders config nodes = bracket acquire release where
 -- | Simple file sender
 data FileSender = FileSender WorkerAddr ProcessId
   deriving (Generic, Binary, Show)
+
+-- | The senders' processes, named for error messages.
+fileSenderProcesses :: FileSenders -> [(String, ProcessId)]
+fileSenderProcesses (FileSenders senders) =
+  [ ("FileSender on " <> show node, pid) | (node, FileSender _ pid) <- Map.toList senders ]
 
 -- | Copy file from remote sourcePath (on FileSender node) to local destPath (on this node).
 -- Returns number of bytes if successful, Nothing otherwise.
@@ -176,14 +206,27 @@ type TimeStamp = Word64
 data Request = Download TimeStamp OsPath (SendPort Response)
   deriving (Generic, Binary, Show)
 
-data Response = FileDoesNotExist | Chunk B.ByteString | EndOfFile | FileSenderError String
+-- | The sender's answer to a Download request. The file's bytes don't travel as Cloud Haskell messages
+-- (network-transport puts all of them between two nodes on one TCP socket, which held a transfer to
+-- ~370 MB/s on Expanse, and four at once into one node to ~130 MB/s each; bootstrap-compute #1796):
+-- the sender opens a TCP listener for this one download and offers it, and the receiver reads the
+-- file from it.
+data Response = FileDoesNotExist | FileOffer BulkOffer | FileSenderError String
+  deriving (Generic, Binary, Show)
+
+-- | Where to read one file's bytes, and how many there are.
+data BulkOffer = MkBulkOffer
+  { host     :: HostName
+  , port     :: Int
+  , fileSize :: Bytes
+  }
   deriving (Generic, Binary, Show)
 
 
 -- Message sent by FileSender upon creation
 type StartupResponse = ProcessId
 
-startFileSender :: FileSenderConfig -> WorkerAddr -> Job FileSender
+startFileSender :: FileSenderConfig -> WorkerAddr -> Job (FileSender, ProcessId)
 startFileSender config node = do
   let
     getClosure startupResponseSendPort =
@@ -192,8 +235,8 @@ startFileSender config node = do
         `cAp` cPure startupResponseSendPort
 
   Log.info "Start remote FileSender" node
-  pid <- startRemoteService @FileSender node getClosure
-  return $ FileSender node pid
+  (pid, launching) <- startRemoteService @FileSender "FileSender" node getClosure
+  return (FileSender node pid, launching)
 
 -- Shortcut for atomic modifyTVar'
 updateTVar :: TVar a -> (a -> a) -> Process ()
@@ -206,8 +249,11 @@ fileSenderMainLoop :: FileSenderConfig -> SendPort StartupResponse -> Process ()
 fileSenderMainLoop config startupPort = do
   selfPid <- getSelfPid
   Log.info "Start FileSender" selfPid
+  labelMyThread "FileSender"
   sendChan startupPort selfPid
 
+  -- Resolved once: a name lookup per download cost a few ms each (bootstrap-compute #1797).
+  listenAddress <- liftIO . resolveListenAddress . transportHost =<< getSelfNode
   statsVar <- liftIO $ newTVarIO zeroStats
   -- Number of requests currently processing
   processRequestCountVar <- liftIO $ newTVarIO @Int 0
@@ -217,7 +263,7 @@ fileSenderMainLoop config startupPort = do
   requestQueue <- TPrioQueue.new $ \(Download timeStamp _ _ ) -> Down timeStamp
   -- processQueueLoop will be killed automatically on exit, thanks to asyncLinked
   _ <- asyncLinked $ task $
-    processQueueLoop config requestQueue processRequestCountVar statsVar
+    processQueueLoop config listenAddress requestQueue processRequestCountVar statsVar
 
   let
     waitForAnyRequestStart = liftIO $ atomically $ do
@@ -274,11 +320,12 @@ fileSenderMainLoop config startupPort = do
 
 processQueueLoop
   :: FileSenderConfig
+  -> AddrInfo
   -> TPrioQueue (Down TimeStamp) Request
   -> TVar Int
   -> TVar Stats
   -> Process ()
-processQueueLoop config queue processRequestCountVar statsVar = do
+processQueueLoop config listenAddress queue processRequestCountVar statsVar = do
   let
     sentBytesToStats :: Maybe FileSize -> Stats
     sentBytesToStats maybeBytes = case maybeBytes of
@@ -289,7 +336,7 @@ processQueueLoop config queue processRequestCountVar statsVar = do
       Nothing -> zeroStats { numErrors = 1 }
 
     doDownloadWithStats filePath responsePort = do
-      (time, sendResult) <- measureRealTime $ sendFileWithTimeout config.timeout responsePort filePath
+      (time, sendResult) <- measureRealTime $ sendFileWithTimeout config.timeout listenAddress responsePort filePath
       -- update stats
       let sendStats = sentBytesToStats sendResult <> zeroStats {parallelTime = time}
       addToStatsVar statsVar sendStats
@@ -394,43 +441,124 @@ removeIfExists path =
       throwM e
 
 sendFile
-  :: SendPort Response
+  :: AddrInfo
+  -> SendPort Response
   -> OsPath
   -> Process (Maybe FileSize)
-sendFile sendPort path = do
-  let
-    sendChunks :: Bytes -> Handle -> Process FileSize
-    sendChunks numBytes handle = do
-      -- 1MB chunks.
-      -- NB: larger chunks reduce messaging overhead but require more RAM.
-      -- According to our tests on Expanse, the overhead is significant (up to 100%) for 4KB chunks,
-      -- but is negligible for 40KB or higher.
-      chunk <- liftIO $ B.hGetSome handle $ 1024*1024
-      if B.null chunk then do
-        sendChan sendPort EndOfFile
-        return $ FileSize numBytes
-      else do
-        sendChan sendPort (Chunk chunk)
-        let numBytes' = numBytes + B.length chunk
-        sendChunks numBytes' handle
-
+sendFile listenAddress sendPort path = do
   exists <- liftIO $ doesFileExist path
   if exists then do
-    (time, numBytes) <- measureRealTime $ withFile path ReadMode (sendChunks 0)
+    (time, numBytes) <- measureRealTime $ withFile path ReadMode $ \handle -> do
+      fileSize <- liftIO $ fromIntegral <$> hFileSize handle
+      bracket (liftIO $ listenOnce listenAddress) (liftIO . Socket.close) $ \listener -> do
+        (host, port) <- liftIO $ numericAddress listener
+        sendChan sendPort $ FileOffer $ MkBulkOffer host port fileSize
+        maybeConnection <- liftIO $ System.timeout receiverConnectMicroseconds $ Socket.accept listener
+        case maybeConnection of
+          Nothing -> Log.throwError $ "FileSender: the receiver did not connect within "
+            <> show receiverConnectMicroseconds <> " us for " <> show path
+          Just (connection, _) -> liftIO $
+            (copyHandleToSocket handle connection fileSize >> Socket.gracefulClose connection 5000)
+              `finally` Socket.close connection
+        return fileSize
     -- Log.info doesn't look good (extra spacing etc.)
     Log.text $ "FileSender: Sent (bytes, time, path): " <> Log.showText (numBytes, time, path)
-    return $ Just numBytes
+    return $ Just $ FileSize numBytes
   else do
     Log.err $ "FileSender: File does not exist: " <> show path
     sendChan sendPort FileDoesNotExist
     return Nothing
 
+-- | A receiver connects right after it gets the offer. If it hasn't within this time it has
+-- died or given up (NodeLocalFileManager retries a download after 5 minutes with a new request),
+-- and the sender stops waiting so that its request slot and its shutdown are not held forever.
+receiverConnectMicroseconds :: Int
+receiverConnectMicroseconds = 5 * 60 * 1000000
+
+-- | The host name of this node's Cloud Haskell transport: the address the other nodes already
+-- reach it at. A network-transport-tcp address is "host:port:endpoint".
+transportHost :: NodeId -> HostName
+transportHost (NodeId (EndPointAddress address)) =
+  B8.unpack $ B8.intercalate ":" $ dropEnd 2 $ B8.split ':' address
+  where dropEnd n xs = take (length xs - n) xs
+
+-- | The address to listen at: this host, a port the system chooses (as network-transport-tcp's own).
+resolveListenAddress :: HostName -> IO AddrInfo
+resolveListenAddress host = do
+  addresses <- getAddrInfo (Just defaultHints { addrFlags = [AI_PASSIVE], addrSocketType = Stream })
+    (Just host) (Just "0")
+  case addresses of
+    address : _ -> return address
+    []          -> throwM $ userError $ "FileSender: no address for " <> host
+
+listenOnce :: AddrInfo -> IO Socket
+listenOnce address = do
+  listener <- openSocket address
+  (Socket.bind listener (addrAddress address) >> Socket.listen listener 1)
+    `catch` \(e :: SomeException) -> Socket.close listener >> throwM e
+  return listener
+
+-- | The listener's numeric host and port, so that the receiver needs no name lookup.
+numericAddress :: Socket -> IO (HostName, Int)
+numericAddress listener = do
+  (maybeHost, _) <- Socket.getNameInfo [NI_NUMERICHOST] True False =<< Socket.getSocketName listener
+  port <- socketPort listener
+  case maybeHost of
+    Just host -> return (host, fromIntegral port)
+    Nothing   -> throwM $ userError "FileSender: the listener has no numeric address"
+
+connectTo :: HostName -> PortNumber -> IO Socket
+connectTo host port = do
+  addresses <- getAddrInfo (Just defaultHints { addrFlags = [AI_NUMERICHOST, AI_NUMERICSERV], addrSocketType = Stream })
+    (Just host) (Just $ show port)
+  address <- case addresses of
+    address : _ -> return address
+    []          -> throwM $ userError $ "receiveFile: no address for " <> host
+  socket <- openSocket address
+  Socket.connect socket (addrAddress address) `catch` \(e :: SomeException) -> Socket.close socket >> throwM e
+  return socket
+
+-- | 1 MB buffers: on Expanse the old 1 MB messages already made per-message overhead negligible
+-- (it was significant at 4 KB, not at 40 KB), and a buffer per transfer costs little memory.
+bufferBytes :: Int
+bufferBytes = 1024 * 1024
+
+-- | Send exactly the file's first numBytes bytes (its size when the offer was made).
+copyHandleToSocket :: Handle -> Socket -> Bytes -> IO ()
+copyHandleToSocket handle socket numBytes = allocaBytes bufferBytes $ \buffer -> do
+  let
+    go remaining = unless (remaining == 0) $ do
+      count <- hGetBuf handle buffer (min bufferBytes remaining)
+      when (count == 0) $ throwM $ userError $ "FileSender: the file ended " <> show remaining <> " bytes early"
+      sendAllBuf socket buffer count
+      go (remaining - count)
+  go numBytes
+
+sendAllBuf :: Socket -> Ptr Word8 -> Int -> IO ()
+sendAllBuf socket buffer count = do
+  sent <- sendBuf socket buffer count
+  when (sent < count) $ sendAllBuf socket (buffer `plusPtr` sent) (count - sent)
+
+-- | Copy what the socket sends into the handle until the sender closes it; return the bytes copied.
+copySocketToHandle :: Socket -> Handle -> IO Bytes
+copySocketToHandle socket handle = allocaBytes bufferBytes $ \buffer -> do
+  let
+    go received = do
+      count <- recvBuf socket buffer bufferBytes
+      if count == 0 then
+        return received
+      else do
+        hPutBuf handle buffer count
+        go (received + count)
+  go 0
+
 sendFileWithTimeout
   :: Maybe NominalDiffTime
+  -> AddrInfo
   -> SendPort Response
   -> OsPath
   -> Process (Maybe FileSize)
-sendFileWithTimeout mTimeout sendPort path = do
+sendFileWithTimeout mTimeout listenAddress sendPort path = do
   let
     -- NB: we cannot retry sending, because it will send the same chunks twice!
     -- Retrying can be performed on client side only (sending new Download request etc.).
@@ -440,7 +568,7 @@ sendFileWithTimeout mTimeout sendPort path = do
     runWithTimeout :: (Binary a, Typeable a) => Process a -> Process (AsyncResult a)
     runWithTimeout = runWithRetryTimeout policy beforeRetry
 
-  asyncResult <- runWithTimeout $ sendFile sendPort path
+  asyncResult <- runWithTimeout $ sendFile listenAddress sendPort path
   case asyncResult of
     AsyncDone (res :: Maybe FileSize) -> return res
     _ -> do
@@ -449,42 +577,30 @@ sendFileWithTimeout mTimeout sendPort path = do
       _ <- runWithTimeout $ sendChan sendPort $ FileSenderError (show asyncResult)
       return Nothing
 
--- | Read chunks from port and write them to file
+-- | Read the sender's answer, then the file's bytes, into a temporary file that is renamed to
+-- path only if every byte of the offer arrived.
 -- Return file size if success, Nothing otherwise
--- TODO: report number of bytes if fails
 receiveFile
   :: ReceivePort Response
   -> OsPath
   -> Process (Maybe FileSize)
 receiveFile port path = do
-  let
-    --withFileWriteViaTemp version that reuses existing handle if file is already open.
-    withFileOrExistingHandle :: Maybe Handle -> (Handle -> Process a) -> Process a
-    withFileOrExistingHandle Nothing f = do
+  response <- receiveChan port
+  case response of
+    FileOffer offer -> do
       exists <- liftIO $ doesFileExist path
       when exists $ Log.warn "Destination path exists and will be overwritten: " path
-      withFileWriteViaTemp path f
-    withFileOrExistingHandle (Just handle) f = f handle
-
-    getChunks :: Maybe Handle -> Maybe Bytes -> Process (Maybe FileSize)
-    getChunks maybeHandle maybeSize = do
-      -- -- Extra logging for debug purposes:
-      -- case maybeHandle of
-      --   Just _ -> return ()
-      --   Nothing -> Log.info "FileSenders: getChunks: wait for the first chunk" path
-      response <- receiveChan port
-      case response of
-        Chunk bytes -> withFileOrExistingHandle maybeHandle $ \handle -> do
-          liftIO $ B.hPut handle bytes
-          let
-            oldSize = maybe 0 id maybeSize
-            size = oldSize + B.length bytes
-          getChunks (Just handle) (Just size)
-        EndOfFile -> withFileOrExistingHandle maybeHandle $ \_ -> do
-          let size = maybe 0 id maybeSize
-          return $ Just $ FileSize size
-        _ -> do
-          Log.err $ "receiveFile: " <> show (response, path)
+      result <- try $ withFileWriteViaTemp path $ \handle -> liftIO $
+        bracket (connectTo offer.host (fromIntegral offer.port)) Socket.close $ \socket -> do
+          received <- copySocketToHandle socket handle
+          -- A sender that dies mid-transfer closes the connection early: keep nothing.
+          when (received /= offer.fileSize) $ throwM $ userError $
+            "received " <> show received <> " of " <> show offer.fileSize <> " bytes"
+      case result of
+        Right () -> return $ Just $ FileSize offer.fileSize
+        Left (e :: SomeException) -> do
+          Log.err $ "receiveFile: " <> show (offer, path, e)
           return Nothing
-
-  getChunks Nothing Nothing
+    _ -> do
+      Log.err $ "receiveFile: " <> show (response, path)
+      return Nothing

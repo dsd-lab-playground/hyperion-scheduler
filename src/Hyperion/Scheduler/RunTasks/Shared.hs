@@ -35,7 +35,10 @@ withWriteM :: (MonadConc m) => (Shared m a) -> (a -> m (a, b)) -> m b
 withWriteM (MkShared lock ref) go = RWLock.withWrite lock $ do
   value <- readIORef ref
   (value', res) <- go value
-  writeIORef ref value'
+  -- (bootstrap-compute #1807) The new value is stored evaluated (to WHNF; for a Map, its whole spine). A lazy write stored a
+  -- thunk, and a value read only now and then grew one thunk per write: the scheduler's path map, read only for node-local
+  -- inputs, was never evaluated in a run whose files are all on shared storage, and held a chain of ~200,000 unions.
+  writeIORef ref $! value'
   pure res
 
 withRead :: (MonadConc m) => (Shared m a) -> (a -> b) -> m b
