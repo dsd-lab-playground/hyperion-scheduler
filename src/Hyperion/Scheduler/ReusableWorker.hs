@@ -29,7 +29,8 @@ import Hyperion.OsPath                            (OsPath)
 import Hyperion.Scheduler.RemoteUtil              (RemoteService (..),
                                                    callOnNode,
                                                    startRemoteService,
-                                                   stopRemoteService)
+                                                   stopRemoteService,
+                                                   timeForServiceToStart)
 
 data ReusableWorker = ReusableWorker ProcessId
   deriving (Generic, Binary, Eq, Show, Ord, NFData)
@@ -56,7 +57,7 @@ withLocalReusableWorker = bracket acquire release where
 -- | Start a service that is a 'ReusableWorker'.
 spawnRemoteReusableWorker :: WorkerAddr -> OsPath -> Job RemoteService
 spawnRemoteReusableWorker workerAddr logPath = do
-  service <- startRemoteService ("ReusableWorker on " <> show workerAddr)
+  service <- startRemoteService timeForServiceToStart ("ReusableWorker on " <> show workerAddr)
     (remoteEvalOnWorkerWithCustomLog (const logPath) workerAddr)
     (\startupPort -> static startReusableWorker `cAp` cPure startupPort)
   lift $ link service.pid

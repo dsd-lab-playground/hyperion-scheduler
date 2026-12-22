@@ -33,6 +33,10 @@ A run holds all its nodes, so losing a worker must not leave them idle.
   again: it may have left part of its output.
 - A file sender, file manager or node supervisor that does not start, or that
   ends during the run, fails the run with an error that names it and its node.
+  So does a worker kept for several tasks, also while it waits for one.
+
+After a failed run no worker is left, but a program that a killed worker had
+started goes on until the job ends.
 
 A worker that is connected but hangs looks like one whose task takes long, so
 nothing here notices it.
@@ -73,8 +77,7 @@ stack exec -- hyperion-scheduler-test local \
 ```
 
 The scheduler and its node supervisor run in this process, and each task runs
-on a new worker process (or on a thread of this process, with
-`HYPERION_SCHEDULER_NODE_SUPERVISORS=0`). A single node is reported to the
+on a new worker process. A single node is reported to the
 scheduler with `--cpus` CPUs (all cores by default). `--base-dir` defaults to `tmp/hyperion-scheduler-linear-transform-test`
 in the current directory and holds the results, the logs, and
 `node_local_storage/`, which stands in for a compute node's local scratch so the

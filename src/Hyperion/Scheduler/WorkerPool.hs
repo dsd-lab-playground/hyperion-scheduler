@@ -37,6 +37,7 @@ module Hyperion.Scheduler.WorkerPool where
 import Control.Concurrent.MVar.Strict     (MVar, modifyMVar_, newMVar, putMVar,
                                            readMVar, takeMVar, tryPutMVar)
 import Control.DeepSeq                    (NFData)
+import Control.Distributed.Process.Async  qualified as Async
 import Control.Monad                      (forM, replicateM, when)
 import Control.Monad.Catch                (MonadMask, bracket, bracketOnError,
                                            finally)
@@ -62,7 +63,7 @@ import Hyperion.Scheduler.ConcurrentQueue (ConcurrentQueue, flushQueue,
 import Hyperion.Scheduler.FilePath        (getAddr)
 import Hyperion.Scheduler.NodeSupervisor  (NodeSupervisor, runOnNodeSupervisor,
                                            withNodeSupervisor)
-import Hyperion.Scheduler.RemoteUtil      (RemoteService (..))
+import Hyperion.Scheduler.RemoteUtil      (RemoteService (..), asyncLocalJob)
 import Hyperion.Scheduler.ReusableWorker  (ReusableWorker (..),
                                            deleteReusableWorker,
                                            runOnReusableWorker,
@@ -196,7 +197,9 @@ deleteNodeWorkerPool pool = do
   when (not $ Set.null busy) $ do
     Log.warn "NodeWorkerPool shutdown: some workers are still busy" $
       Set.map workerCpuIdToString busy
-  mapM_ deleteTWorker $ Map.elems pool.workerMap
+  -- All at once: each can take up to 30 s if the node no longer answers.
+  stopping <- mapM (asyncLocalJob . deleteTWorker) $ Map.elems pool.workerMap
+  lift $ mapM_ Async.wait stopping
 
 
 -- WorkerPool

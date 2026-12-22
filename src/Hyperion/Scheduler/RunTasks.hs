@@ -69,7 +69,8 @@ import Hyperion.Scheduler.FileService               (FileService, Response (..),
 import Hyperion.Scheduler.RemoteUtil                (AsyncFailedException (..),
                                                      asyncLinkedLocalJob,
                                                      getJobNodes, runUntil,
-                                                     throwOnAsyncFailed)
+                                                     throwOnAsyncFailed,
+                                                     waitUntilEnded)
 import Hyperion.Scheduler.RunTasks.NodeStatus       (NodeStatus)
 import Hyperion.Scheduler.RunTasks.NodeStatus       qualified as NodeStatus
 import Hyperion.Scheduler.RunTasks.ProgressMap      (ProgressMap)
@@ -722,7 +723,7 @@ runTaskMap config deadline taskMap = do
         -- At the deadline, or in a failed run, this also kills the running tasks: they are linked to their nodeLoop.
         cancelNodeLoops = lift $ do
           mapM_ Async.cancel nodeLoopHandleMap
-          mapM_ Async.wait nodeLoopHandleMap
+          mapM_ (waitUntilEnded . Async.asyncWorker) nodeLoopHandleMap
 
       -- The node loops end before the services that they use, also in a failed run.
       finished <- flip onException (lift $ Async.cancel cleanupLoopHandle) $

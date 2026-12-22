@@ -23,7 +23,8 @@ import Control.Distributed.Process         (Closure, NodeId, Process, ProcessId,
                                             ProcessMonitorNotification (..),
                                             SendPort, kill, matchChan, matchIf,
                                             matchSTM, monitor, newChan,
-                                            receiveWait, spawnLocal)
+                                            receiveTimeout, receiveWait,
+                                            spawnLocal)
 import Control.Distributed.Process.Async   (Async, AsyncResult (..), async,
                                             asyncLinked, asyncWorker, cancel,
                                             task, wait, waitSTM, waitTimeout)
@@ -31,20 +32,23 @@ import Control.Distributed.Process.Closure (SerializableDict (..))
 import Control.Exception                   (BlockedIndefinitelyOnMVar (..),
                                             Exception, SomeException,
                                             fromException, handle, throwTo)
-import Control.Monad.Catch                 (bracket, mask, onException, throwM,
-                                            try)
+import Control.Monad                       (when)
+import Control.Monad.Catch                 (bracket, finally, mask, onException,
+                                            throwM, try)
 import Control.Monad.IO.Class              (liftIO)
 import Control.Monad.Reader                (ask, asks, runReaderT)
 import Control.Monad.Trans                 (lift)
 import Data.Binary                         (Binary)
 import Data.Map.Strict                     qualified as Map
-import Data.Time.Clock                     (UTCTime, diffUTCTime,
-                                            getCurrentTime)
+import Data.Maybe                          (isNothing)
+import Data.Time.Clock                     (NominalDiffTime, UTCTime,
+                                            diffUTCTime, getCurrentTime)
 import Data.Typeable                       (Typeable)
 import Hyperion                            (Dict (..), Job, JobEnv (..),
                                             Serializable, Static, cAp,
                                             closureDict)
 import Hyperion.CallClosure                (call')
+import Hyperion.Job                        (timeForJobWorkerToConnect)
 import Hyperion.Log                        qualified as Log
 import Hyperion.Scheduler.Config           (Config (..))
 import Hyperion.Scheduler.Types            (Node (..))
@@ -182,40 +186,45 @@ data RemoteServiceLost = MkRemoteServiceLost
 -- | Start a service on a worker of its own, given what runs a closure on such a
 -- worker. The service begins by sending its process on the given port. Throws
 -- 'RemoteServiceLost' if it ends before that, for example because its worker did
--- not connect in time.
+-- not connect in time, or has not done it within the given time.
 startRemoteService
-  :: String
+  :: NominalDiffTime
+  -> String
   -> (Closure (Process ()) -> Job ())
   -> (SendPort ProcessId -> Closure (Process ()))
   -> Job RemoteService
-startRemoteService name runOnWorker mkService = do
+startRemoteService startLimit name runOnWorker mkService = do
   (startupPort, startupReplies) <- lift newChan
   launching <- asyncLocalJob $ runOnWorker $ mkService startupPort
   let
-    awaitStart = receiveWait
+    lost reason = Log.throw $ MkRemoteServiceLost name $ "did not start: " <> reason
+    awaitStart = receiveTimeout (ceiling (1e6 * startLimit))
       [ matchChan startupReplies pure
-      , matchSTM (waitSTM launching) $ \result ->
-          Log.throw $ MkRemoteServiceLost name $ "did not start: " <> show result
-      ]
+      , matchSTM (waitSTM launching) (lost . show)
+      ] >>= maybe (lost $ "nothing heard from it in " <> show startLimit) pure
   pid <- lift $ awaitStart `onException` cancel launching
   Log.info "Started" (name, pid)
   pure MkRemoteService{..}
 
 -- | Ask the service to stop, as the given action does, and wait until its worker
--- has been told to shut down. A service that takes more than 30 s is left behind.
+-- has been told to shut down. A service that takes more than 30 s is left behind,
+-- and so is one whose stop is interrupted, for example by the loss of another.
 stopRemoteService :: (ProcessId -> Process ()) -> RemoteService -> Process ()
-stopRemoteService askToStop service = do
-  askToStop service.pid
-  waitTimeout 30_000_000 service.launching >>= \case
-    Just _  -> pure ()
-    Nothing -> do
-      Log.warn "Service did not stop in time" (service.name, service.pid)
-      cancel service.launching
+stopRemoteService askToStop service =
+  askAndWait `finally` cancel service.launching
+  where
+    askAndWait = do
+      askToStop service.pid
+      stopped <- waitTimeout 30_000_000 service.launching
+      when (isNothing stopped) $
+        Log.warn "Service did not stop in time" (service.name, service.pid)
 
 -- | Run the action with a service on a worker of its own (see
 -- 'startRemoteService' and 'stopRemoteService'). If the service ends during the
 -- action, 'RemoteServiceLost' is thrown to the action: a request to a service
--- that is gone would wait for ever.
+-- that is gone would wait for ever. With services inside each other, the outer
+-- ones are watched while the inner ones stop, so a loss then is an error too. It
+-- can take the place of an earlier error; both are in the log.
 withRemoteService
   :: String
   -> (Closure (Process ()) -> Job ())
@@ -223,9 +232,25 @@ withRemoteService
   -> (ProcessId -> Process ())
   -> (ProcessId -> Job a)
   -> Job a
-withRemoteService name runOnWorker mkService askToStop use =
+withRemoteService = withRemoteServiceWithin timeForServiceToStart
+
+-- | For the service's worker to connect, and as much again for the service to
+-- start on it.
+timeForServiceToStart :: NominalDiffTime
+timeForServiceToStart = 2 * timeForJobWorkerToConnect
+
+-- | 'withRemoteService', with the time that the service has to start.
+withRemoteServiceWithin
+  :: NominalDiffTime
+  -> String
+  -> (Closure (Process ()) -> Job ())
+  -> (SendPort ProcessId -> Closure (Process ()))
+  -> (ProcessId -> Process ())
+  -> (ProcessId -> Job a)
+  -> Job a
+withRemoteServiceWithin startLimit name runOnWorker mkService askToStop use =
   bracket
-    (startRemoteService name runOnWorker mkService)
+    (startRemoteService startLimit name runOnWorker mkService)
     (lift . stopRemoteService askToStop) $ \service ->
       bracket (lift $ watch service) (lift . killAndWait) $ \_ -> use service.pid
   where
@@ -233,12 +258,20 @@ withRemoteService name runOnWorker mkService askToStop use =
       user <- liftIO myThreadId
       spawnLocal $ do
         result <- wait service.launching
-        liftIO $ throwTo user $ MkRemoteServiceLost name $ "ended: " <> show result
+        let lost = MkRemoteServiceLost name $ "ended: " <> show result
+        Log.err lost
+        liftIO $ throwTo user lost
 
 -- | Kill the local process, and wait until it has ended.
 killAndWait :: ProcessId -> Process ()
 killAndWait pid = do
-  ref <- monitor pid
   kill pid "no longer needed"
+  waitUntilEnded pid
+
+-- | Wait until the process has ended. ('Async.wait' after 'Async.cancel' does
+-- not: it returns when the process has been told to end.)
+waitUntilEnded :: ProcessId -> Process ()
+waitUntilEnded pid = do
+  ref <- monitor pid
   receiveWait
     [matchIf (\(ProcessMonitorNotification ref' _ _) -> ref' == ref) (\_ -> pure ())]

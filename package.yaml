@@ -102,6 +102,7 @@ tests:
     - containers
     - directory
     - distributed-process
+    - distributed-process-async
     - exceptions
     - filepath
     - hyperion
