@@ -175,6 +175,7 @@ test-suite hyperion-scheduler-unit-test
     , hyperion-scheduler
     , hyperion-util
     , mtl
+    , stm
     , store
     , text
     , time
