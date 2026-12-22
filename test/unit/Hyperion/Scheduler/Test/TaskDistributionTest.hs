@@ -54,8 +54,8 @@ runTest :: IO ()
 runTest = do
   let
     atStart = testTask "AtStart" [] [q]
-    -- Accepts one thread at the start of a run, but needs 5 from the queue.
-    growing = (testTask "Growing" [] [p1]) { moreInQueue = 4, maxThreads = 5 }
+    -- Takes one thread at the start of a run, but 5 from the queue.
+    growing = (testTask "Growing" [] [p1]) { moreInQueue = 4 }
     large   = (testTask "Large" [] [p1]) { minThreads = 5, maxThreads = 5 }
     -- Leaves no CPU at the start for another task.
     filling = (testTask "Filling" [] [q]) { minThreads = 4, maxThreads = 4 }

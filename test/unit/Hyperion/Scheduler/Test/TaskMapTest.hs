@@ -85,7 +85,7 @@ data TestTask = MkTestTask
     -- never forced: these tests only ask whether one exists.
   , minThreads    :: NumCPUs
   , moreInQueue   :: NumCPUs
-    -- ^ How many more threads it needs at least when it starts from the queue.
+    -- ^ Added to both limits when the task starts from the queue.
   , maxThreads    :: NumCPUs
   } deriving (Eq, Ord, Show, Generic, ToJSON)
 
@@ -111,10 +111,8 @@ instance IsTask TestTask where
   taskClosure t
     | t.computes = Just $ error "TestTask closure is never run"
     | otherwise  = Nothing
-  taskMinThreads stage t = case stage of
-    InitialRun    -> t.minThreads
-    InProgressRun -> t.minThreads + t.moreInQueue
-  taskMaxThreads _ t  = t.maxThreads
+  taskMinThreads s t  = t.minThreads + if s == InProgressRun then t.moreInQueue else 0
+  taskMaxThreads s t  = t.maxThreads + if s == InProgressRun then t.moreInQueue else 0
   taskIsPlaceholder t = t.isPlaceholder
 
 testTask :: String -> [OsPath] -> [OsPath] -> TestTask
