@@ -40,7 +40,7 @@ import Control.DeepSeq                    (NFData)
 import Control.Distributed.Process.Async  qualified as Async
 import Control.Monad                      (forM, replicateM, when)
 import Control.Monad.Catch                (MonadMask, bracket, bracketOnError,
-                                           finally)
+                                           finally, uninterruptibleMask)
 import Control.Monad.Cont                 (ContT (..), evalContT)
 import Control.Monad.Reader               (asks)
 import Control.Monad.Trans                (MonadIO, lift, liftIO)
@@ -63,7 +63,8 @@ import Hyperion.Scheduler.ConcurrentQueue (ConcurrentQueue, flushQueue,
 import Hyperion.Scheduler.FilePath        (getAddr)
 import Hyperion.Scheduler.NodeSupervisor  (NodeSupervisor, runOnNodeSupervisor,
                                            withNodeSupervisor)
-import Hyperion.Scheduler.RemoteUtil      (RemoteService (..), asyncLocalJob)
+import Hyperion.Scheduler.RemoteUtil      (RemoteService (..), asyncLocalJob,
+                                           spawnLocalJob, waitUntilEnded)
 import Hyperion.Scheduler.ReusableWorker  (ReusableWorker (..),
                                            deleteReusableWorker,
                                            runOnReusableWorker,
@@ -188,6 +189,8 @@ withNodeWorkerPool logDir node go =
         cpuTimeVar <- newMVar 0
         pure NodeWorkerPool { workerMap = Map.fromList (zip ids workers), .. }
 
+-- | Stop the pool's workers. If this is interrupted, they are stopped all the
+-- same, in the background.
 deleteNodeWorkerPool :: NodeWorkerPool -> Job ()
 deleteNodeWorkerPool pool = do
   idle <- fmap Set.fromList $ liftIO $ flushQueue pool.idleWorkers
@@ -197,9 +200,15 @@ deleteNodeWorkerPool pool = do
   when (not $ Set.null busy) $ do
     Log.warn "NodeWorkerPool shutdown: some workers are still busy" $
       Set.map workerCpuIdToString busy
-  -- All at once: each can take up to 30 s if the node no longer answers.
-  stopping <- mapM (asyncLocalJob . deleteTWorker) $ Map.elems pool.workerMap
-  lift $ mapM_ Async.wait stopping
+  -- In a process of its own, which an interrupt here does not reach. Creating
+  -- it must not be interrupted either.
+  stopping <- uninterruptibleMask $ \restore -> spawnLocalJob $ restore stopWorkers
+  lift $ waitUntilEnded stopping
+  where
+    -- All at once: each can take up to 30 s if the node no longer answers.
+    stopWorkers = do
+      stops <- mapM (asyncLocalJob . deleteTWorker) $ Map.elems pool.workerMap
+      lift $ mapM_ Async.wait stops
 
 
 -- WorkerPool

@@ -14,6 +14,7 @@ import Hyperion.Scheduler.Test.StorageStrategyTest qualified as StorageStrategyT
 import Hyperion.Scheduler.Test.StoreFileTest       qualified as StoreFileTest
 import Hyperion.Scheduler.Test.TaskFilesTest       qualified as TaskFilesTest
 import Hyperion.Scheduler.Test.TaskMapTest         qualified as TaskMapTest
+import Hyperion.Scheduler.Test.WorkerPoolTest      qualified as WorkerPoolTest
 import Hyperion.Scheduler.Test.WriteFileAtomicTest qualified as WriteFileAtomicTest
 
 main :: IO ()
@@ -28,5 +29,6 @@ main = do
   StorageStrategyTest.runTest
   RunUntilTest.runTest
   FileUsagesTest.runTest
+  WorkerPoolTest.runTest
   SharedTest.runTest
   RemoteServiceTest.runTest
