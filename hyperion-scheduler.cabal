@@ -34,6 +34,7 @@ library
       Hyperion.Scheduler.RunTasks.RemoteRunTask
       Hyperion.Scheduler.RunTasks.Report
       Hyperion.Scheduler.RunTasks.Shared
+      Hyperion.Scheduler.RunTasks.StallDetector
       Hyperion.Scheduler.RunTasks.TaskDistribution
       Hyperion.Scheduler.RunTasks.TaskPriority
       Hyperion.Scheduler.RunTasks.TChangeNotifier
@@ -147,6 +148,7 @@ test-suite hyperion-scheduler-unit-test
       Hyperion.Scheduler.Test.RemoteServiceTest
       Hyperion.Scheduler.Test.RunUntilTest
       Hyperion.Scheduler.Test.SharedTest
+      Hyperion.Scheduler.Test.StallDetectorTest
       Hyperion.Scheduler.Test.StorageStrategyTest
       Hyperion.Scheduler.Test.StoreFileTest
       Hyperion.Scheduler.Test.TaskDistributionTest

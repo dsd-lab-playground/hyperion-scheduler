@@ -22,6 +22,7 @@ import Hyperion                  (Dict (..), HostNameStrategy (..),
 import Hyperion.OsPath           (OsPath, (</>))
 import Hyperion.OsString         (fromString)
 import Hyperion.Scheduler.Config qualified as Scheduler
+import Hyperion.Scheduler.Types  (FileSize)
 import Hyperion.Slurm            (SbatchOptions (..))
 import Hyperion.Slurm            qualified as Slurm
 import System.Environment        (getEnv)
@@ -123,13 +124,13 @@ getSchedulerConfig = \case
 
 -- * Local (no SLURM) configuration
 
--- | Scheduler config for a single local "node". @localStoragePath@ stands in
--- for node-local scratch, so the file-service and cleanup logic is exercised
+-- | Scheduler config for a single local "node" with the given node-local
+-- storage. @localStoragePath@ stands in for node-local scratch, so the file-service and cleanup logic is exercised
 -- locally too.
-localSchedulerConfig :: OsPath -> Scheduler.Config
-localSchedulerConfig localStoragePath = Scheduler.MkConfig
+localSchedulerConfig :: FileSize -> OsPath -> Scheduler.Config
+localSchedulerConfig nodeLocalStorageSize localStoragePath = Scheduler.MkConfig
   { nodeMemory           = 4 * 1024 * 1024 * 1024
-  , nodeLocalStorageSize = 1024 * 1024 * 1024
+  , nodeLocalStorageSize = nodeLocalStorageSize
   , localStoragePath     = localStoragePath
   , reportInterval       = 5
   }

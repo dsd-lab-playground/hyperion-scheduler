@@ -32,9 +32,6 @@ readQueue = liftIO . atomically . readTQueue
 writeQueue :: (MonadIO m) => ConcurrentQueue a -> a -> m ()
 writeQueue q = liftIO . atomically . writeTQueue q
 
-writeListQueue :: (MonadIO m) => ConcurrentQueue a -> [a] -> m ()
-writeListQueue q = liftIO . atomically . mapM_ (writeTQueue q)
-
 flushQueue :: (MonadIO m) => ConcurrentQueue a -> m [a]
 flushQueue = liftIO . atomically . flushTQueue
 

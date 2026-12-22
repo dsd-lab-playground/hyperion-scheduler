@@ -29,16 +29,16 @@ waitChange tVar oldValue = do
   check $ newValue /= oldValue
   return newValue
 
--- | `runWithRetry notifier go` runs `go`, which returns (Maybe a).
+-- | `runWithRetry notifier go` runs `go` on the current count of changes. It returns (Maybe a).
 -- In case of `Just a` we return `a`.
 -- In case of `Nothing`, we wait for `notifier` changes and retry.
 -- This resembles `Control.Concurrent.STM.retry` logic,
 -- but with custom `TChangeNotifier` and outside of `STM` monad.
-runWithRetry :: MonadIO m => TChangeNotifier -> m (Maybe a) -> m a
+runWithRetry :: MonadIO m => TChangeNotifier -> (Integer -> m (Maybe a)) -> m a
 runWithRetry notifier go = do
   let
     go' oldValue = do
-      maybeRes <- go
+      maybeRes <- go oldValue
       case maybeRes of
         Just res -> return res
         Nothing  -> do

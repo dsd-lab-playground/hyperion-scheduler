@@ -42,8 +42,8 @@ import Hyperion.Slurm                          (SbatchOptions (..),
 import Options.Applicative                     (Parser, ParserInfo, auto,
                                                 execParser, fullDesc, help,
                                                 helper, info, long, metavar,
-                                                option, optional, progDesc, str,
-                                                value, (<**>))
+                                                option, optional, progDesc,
+                                                showDefault, str, value, (<**>))
 import System.Console.Concurrent               (withConcurrentOutput)
 import System.Directory.OsPath                 (createDirectoryIfMissing,
                                                 makeAbsolute)
@@ -83,9 +83,11 @@ toProblem opts = MkCyclicShiftProblem
 -- | @local@ options: 'ProblemOptions', the size of the fake node, and the
 -- time after which the deadline pass stops.
 data LocalOptions = LocalOptions
-  { problem   :: ProblemOptions
-  , cpus      :: Maybe Int
-  , stopAfter :: Maybe Double
+  { problem          :: ProblemOptions
+  , cpus             :: Maybe Int
+  , stopAfter        :: Maybe Double
+    -- | The fake node's node-local storage, in bytes
+  , localStorageSize :: Int
   } deriving (Show)
 
 localOptsParser :: Parser LocalOptions
@@ -95,6 +97,9 @@ localOptsParser = do
     <> help "CPUs to give the local node (default: all available)"
   stopAfter <- optional $ option auto $ long "stop-after" <> metavar "SECONDS"
     <> help "Also run a pass that stops this long after its start, then finish it"
+  localStorageSize <- option auto $ long "local-storage-size" <> metavar "BYTES"
+    <> value (1024 * 1024 * 1024) <> showDefault
+    <> help "Node-local storage of the local node"
   pure LocalOptions{..}
 
 localOptsInfo :: ParserInfo LocalOptions
@@ -136,7 +141,8 @@ runLocal opts = withConcurrentOutput $ do
       , programLogDir   = baseDir </> "logs"
       , programDataDir  = baseDir </> "data"
       }
-    schedulerConfig = TestConfig.localSchedulerConfig (baseDir </> "node_local_storage")
+    schedulerConfig = TestConfig.localSchedulerConfig
+      (fromIntegral opts.localStorageSize) (baseDir </> "node_local_storage")
   Log.info "Running locally" (baseDir, cpus)
   -- Worker processes that the scheduler's node supervisor launches inherit it.
   setEnv localWorkersEnvVar "1"
