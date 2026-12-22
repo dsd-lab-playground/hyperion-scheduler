@@ -29,11 +29,11 @@ A run holds all its nodes, so losing a worker must not leave them idle.
 - A worker has 5 minutes to connect (`Hyperion.Job.timeForJobWorkerToConnect`).
 - A task's worker that is lost before it connects has been sent no work, so
   another is launched, up to 3 in all. Then the task fails.
-- A worker that dies while it runs a task fails the run. The task is not run
-  again: it may have left part of its output.
+- A worker that dies while it runs a task, or is ready for its next one, fails
+  the run. The task is not run again: it may have left part of its output.
 - A file sender, file manager or node supervisor that does not start, or that
   ends during the run, fails the run with an error that names it and its node.
-  So does a worker kept for several tasks, also while it waits for one.
+- A worker that copies files, if it dies, fails the run when it is next needed.
 
 After a failed run no worker is left, but a program that a killed worker had
 started goes on until the job ends.
