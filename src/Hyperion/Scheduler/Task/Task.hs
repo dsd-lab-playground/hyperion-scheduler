@@ -32,6 +32,7 @@ import Control.Monad                       (join)
 import Control.Monad.IO.Class              (MonadIO, liftIO)
 import Data.Aeson                          (ToJSON (..))
 import Data.Binary                         (Binary (..))
+import Data.BinaryHash                     (hashUntyped)
 import Data.Data                           (Proxy (..))
 import Data.Foldable.Extra                 (allM, traverse_)
 import Data.Functor                        (($>), (<&>))
@@ -42,7 +43,8 @@ import Data.Set                            (Set)
 import Data.Set                            qualified as Set
 import Data.Store                          (Store)
 import Data.Text                           (Text)
-import Data.Typeable                       (cast, typeOf)
+import Data.Typeable                       (cast, typeOf, typeRep,
+                                            typeRepFingerprint)
 import Data.Void                           (Void)
 import GHC.Generics                        (Generic)
 import Hyperion                            (Dict (..), Static (..), cAp, cPure)
@@ -65,7 +67,7 @@ import Hyperion.Scheduler.Task.IsTask      (IsTask (..), Model (..),
                                             estimatesFromModel)
 import Hyperion.Scheduler.Task.TaskLink    (HasTaskChain (..),
                                             TaskChain (TaskNode), TaskLink (..))
-import Hyperion.Scheduler.Task.WrappedTask (wrapTask)
+import Hyperion.Scheduler.Task.WrappedTask (wrapTaskWithHash)
 import Hyperion.Scheduler.TaskFiles        (MonadTaskFiles, doesTaskFileExist)
 import Hyperion.Scheduler.Types            (Estimate (..), NumCPUs)
 import Hyperion.Util.EncodeFile            (decodeStoreFile,
@@ -659,7 +661,13 @@ instance {-# OVERLAPPABLE #-}
   , Static (Binary k)
   , IsTask (Task r k)
   ) => HasTaskChain m r c k where
-  taskChain resolver cfg = TaskNode (wrapTask <$> taskLink resolver cfg) (taskChain resolver cfg)
+  taskChain resolver cfg = TaskNode (wrap <$> taskLink resolver cfg) (taskChain resolver cfg)
+    where
+      -- All tasks of the node have this type, resolver and config, which can
+      -- be large: they are hashed once.
+      shared = hashUntyped
+        (typeRepFingerprint (typeRep (Proxy @(Task r k))), resolver, toConfig cfg :: TaskConfig k)
+      wrap t = wrapTaskWithHash (hashUntyped (shared, t.key)) t
 
 
 data ListTaskKey k = MkListTaskKey

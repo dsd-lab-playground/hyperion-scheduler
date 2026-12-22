@@ -13,6 +13,7 @@ import Hyperion.Scheduler.Test.SharedTest           qualified as SharedTest
 import Hyperion.Scheduler.Test.StallDetectorTest    qualified as StallDetectorTest
 import Hyperion.Scheduler.Test.StorageStrategyTest  qualified as StorageStrategyTest
 import Hyperion.Scheduler.Test.StoreFileTest        qualified as StoreFileTest
+import Hyperion.Scheduler.Test.TaskChainTest        qualified as TaskChainTest
 import Hyperion.Scheduler.Test.TaskDistributionTest qualified as TaskDistributionTest
 import Hyperion.Scheduler.Test.TaskFilesTest        qualified as TaskFilesTest
 import Hyperion.Scheduler.Test.TaskMapTest          qualified as TaskMapTest
@@ -22,6 +23,7 @@ import Hyperion.Scheduler.Test.WriteFileAtomicTest  qualified as WriteFileAtomic
 
 main :: IO ()
 main = do
+  TaskChainTest.runTest
   TaskMapTest.runTest
   TaskPriorityTest.runTest
   EstimateTest.runTest

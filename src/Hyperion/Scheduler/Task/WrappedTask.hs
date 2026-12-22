@@ -71,8 +71,14 @@ instance IsTask WrappedTask where
 -- same bytes, e.g. keys with a phantom precision. The type's fingerprint
 -- changes between builds, which is fine, since the hash is never saved.
 wrapTask :: (IsTask a, Binary a) => a -> WrappedTask
-wrapTask t = MkWrappedTask
+wrapTask t =
+  wrapTaskWithHash (hashBase64SafeByteString (typeRepFingerprint (typeOf t), t)) t
+
+-- | A WrappedTask with the given hash, which must depend on the task's type
+-- and on all of its contents.
+wrapTaskWithHash :: IsTask a => ByteString -> a -> WrappedTask
+wrapTaskWithHash hash t = MkWrappedTask
   { task  = t
-  , hash  = hashBase64SafeByteString (typeRepFingerprint (typeOf t), t)
+  , hash  = hash
   , shape = taskShape t
   }

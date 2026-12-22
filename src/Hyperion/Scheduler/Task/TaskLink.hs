@@ -42,7 +42,7 @@ emptyTaskLink = MkTaskLink
 
 data TaskChain m k t where
   TaskNil   :: TaskChain m Void t
-  TaskNode  :: TaskLink m k d t -> TaskChain m d t -> TaskChain m k t
+  TaskNode  :: Ord d => TaskLink m k d t -> TaskChain m d t -> TaskChain m k t
   TaskMerge :: TaskChain m k t -> TaskChain m (Variant ks) t -> TaskChain m (Variant (k ': ks)) t
 
 emptyTaskChain :: Applicative m => TaskChain m (Variant '[]) t
@@ -131,29 +131,41 @@ toTaskTree (TaskMerge c1 c2) key = case key of
 
 -- | Turn a TaskChain into a map from tasks to Sets of dependencies. This is
 -- preferred over toTaskTree for performance reasons.
+--
+-- The walk takes all keys of a node of the chain together, so that a task that
+-- many tasks need is made (and hashed) once per node, not once per edge.
 toTaskEdges :: forall m k t . (Monad m, Ord t) => TaskChain m k t -> k -> m (Map t (Set t))
-toTaskEdges chain initialKey = execStateT (go chain initialKey) Map.empty
+toTaskEdges chain initialKey =
+  execStateT (addTasks chain (Set.singleton initialKey)) Map.empty
   where
-    -- (Just task) indicates that the task needs to be done. Nothing indicates
-    -- that it does not.
-    go :: forall k' . TaskChain m k' t -> k' -> StateT (Map t (Set t)) m (Maybe t)
-    go TaskNil _ = error "absurd"
-    go (TaskNode link rest) key = do
-      let task = link.toTask key
-      explored <- gets (Map.member task)
-      if explored
-        then pure (Just task)
-        else do
-          created <- lift $ link.checkCreated key
-          if created
-            -- Task already completed, does not need to be added to the graph
-            then pure Nothing
-            else do
-              -- Explore the dependencies and insert the ones that need to be done
-              maybeDeps <- mapM (go rest) (Set.toList (link.dependencies key))
-              let deps = Set.fromList $ catMaybes maybeDeps
-              modify' (Map.insert task deps)
-              pure $ Just task
-    go (TaskMerge c1 c2) key = case key of
-      VLeft k   -> go c1 k
-      VRight ks -> go c2 ks
+    -- Add the tasks of the given keys that are not done yet, with all that they
+    -- need. Returns the task of each such key.
+    addTasks :: forall k' . TaskChain m k' t -> Set k' -> StateT (Map t (Set t)) m (Map k' t)
+    -- Also ends the walk: a chain can be infinite
+    addTasks _ keys | Set.null keys = pure Map.empty
+    addTasks TaskNil _ = error "absurd"
+    addTasks (TaskMerge c1 c2) keys = do
+      lefts  <- addTasks c1 $ Set.fromDistinctAscList [ k  | VLeft k   <- Set.toAscList keys ]
+      rights <- addTasks c2 $ Set.fromDistinctAscList [ ks | VRight ks <- Set.toAscList keys ]
+      -- 'VLeft' is less than 'VRight'
+      pure $ Map.fromDistinctAscList $
+        Map.toAscList (Map.mapKeysMonotonic VLeft lefts) <>
+        Map.toAscList (Map.mapKeysMonotonic VRight rights)
+    addTasks (TaskNode link rest) keys = do
+      let tasks = Map.fromSet link.toTask keys
+      new <- gets $ \taskMap -> Map.filter (`Map.notMember` taskMap) tasks
+      todo <- lift $ fmap (Map.mapMaybe id) $ flip Map.traverseWithKey new $ \key task -> do
+        created <- link.checkCreated key
+        pure $ if created then Nothing else Just task
+      -- Entered before their dependencies are known, so that no task is
+      -- explored twice
+      modify' $ Map.union $ Map.fromList [ (task, Set.empty) | task <- Map.elems todo ]
+      let dependencies = Map.fromSet link.dependencies (Map.keysSet todo)
+      needed <- addTasks rest (Set.unions dependencies)
+      let tasksOf = Set.fromList . Map.elems . Map.restrictKeys needed
+      modify' $ Map.union $ Map.fromList
+        [ (task, tasksOf deps)
+        | (task, deps) <- zip (Map.elems todo) (Map.elems dependencies)
+        ]
+      -- A task that is done is not in the map
+      gets $ \taskMap -> Map.filter (`Map.member` taskMap) tasks

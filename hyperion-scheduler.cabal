@@ -151,6 +151,7 @@ test-suite hyperion-scheduler-unit-test
       Hyperion.Scheduler.Test.StallDetectorTest
       Hyperion.Scheduler.Test.StorageStrategyTest
       Hyperion.Scheduler.Test.StoreFileTest
+      Hyperion.Scheduler.Test.TaskChainTest
       Hyperion.Scheduler.Test.TaskDistributionTest
       Hyperion.Scheduler.Test.TaskFilesTest
       Hyperion.Scheduler.Test.TaskMapTest
