@@ -404,6 +404,9 @@ runNodeLoop
         RegisterSuccess -> pure ()
         _               -> Log.throwError $ "Failed to register output files: " ++ show (node.address, registerRes)
 
+      -- The tasks of the initial allocation were not counted as using their inputs.
+      -- They have none that are node-local (see validateNodeLocalInputs), and only
+      -- those are counted.
       lift $ decrementActiveFileUsages fileService (taskInputPaths task) node.address
 
       -- The summaries from the sizes the input files had when the task ran:

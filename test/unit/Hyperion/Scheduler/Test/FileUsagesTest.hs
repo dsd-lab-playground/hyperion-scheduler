@@ -55,22 +55,29 @@ runTest = do
         node = case nodes of
           [onlyNode] -> onlyNode.address
           _          -> error $ "expected one node: " <> show nodes
-        use file      = try @_ @ErrorCall $ incrementActiveFileUsages service (Set.singleton file) node
-        giveBack file = try @_ @ErrorCall $ decrementActiveFileUsages service (Set.singleton file) node
+        useAll files = try @_ @ErrorCall $
+          incrementActiveFileUsages service (Set.fromList files) node
+        use file = useAll [file]
+        giveBack file = try @_ @ErrorCall $
+          decrementActiveFileUsages service (Set.singleton file) node
       lift $ do
         reservation <- reserveFilesOnNode service (Map.singleton reserved 10) node
         usedOnce <- sequence [use reserved, giveBack reserved]
         givenBackTooOften <- giveBack reserved
         usedUnknown <- use unknown
+        usedBoth <- useAll [reserved, unknown]
         -- The refused changes have left the count at zero.
         usedTwice <- sequence [use reserved, use reserved, giveBack reserved, giveBack reserved]
-        pure (reservation, usedOnce, usedTwice, givenBackTooOften, usedUnknown)
+        givenBackAtEnd <- giveBack reserved
+        pure
+          ( reservation, usedOnce, usedTwice
+          , [givenBackTooOften, givenBackAtEnd], [usedUnknown, usedBoth] )
   expect "a file is reserved" $ reservation == ReserveSuccess
   expect "a file is used and given back" $ all succeeded usedOnce
   expect "giving back a file that no task uses is an error" $
-    failedWith "Negative usage count" givenBackTooOften
-  expect "using a file that the node does not have is an error" $
-    failedWith "unknown file" usedUnknown
+    all (failedWith "Negative usage count") givenBackTooOften
+  expect "using a file that the node does not have is an error, also among others" $
+    all (failedWith "unknown file") usedUnknown
   expect "a refused change leaves the count as it was" $ all succeeded usedTwice
   putStrLn "All file usage tests passed."
   where

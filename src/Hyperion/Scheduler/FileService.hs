@@ -159,15 +159,18 @@ registerFilesOnNode service fileSizes addr = registerFiles (getFileManager servi
 -- count cannot be changed, since then the scheduler has lost track of the files.
 incrementActiveFileUsages :: FileService -> Set VirtualFilePath -> WorkerAddr -> Process ()
 incrementActiveFileUsages service files addr =
-  checkUsagesChanged =<< incrementActiveUsages (getFileManager service addr) files
+  checkUsagesChanged "count files as used" addr
+    =<< incrementActiveUsages (getFileManager service addr) files
 
 -- | Count the files on the node as used by one task fewer. Throws like
 -- 'incrementActiveFileUsages'.
 decrementActiveFileUsages :: FileService -> Set VirtualFilePath -> WorkerAddr -> Process ()
 decrementActiveFileUsages service files addr =
-  checkUsagesChanged =<< decrementActiveUsages (getFileManager service addr) files
+  checkUsagesChanged "give back used files" addr
+    =<< decrementActiveUsages (getFileManager service addr) files
 
-checkUsagesChanged :: Response -> Process ()
-checkUsagesChanged response = case response of
+checkUsagesChanged :: String -> WorkerAddr -> Response -> Process ()
+checkUsagesChanged request addr response = case response of
   ChangeActiveUsagesSuccess -> pure ()
-  _ -> Log.throwError $ "Failed to change active file usages: " <> show response
+  _ -> Log.throwError $
+    "Failed to " <> request <> " on " <> show addr <> ": " <> show response
