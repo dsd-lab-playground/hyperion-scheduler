@@ -145,6 +145,7 @@ test-suite hyperion-scheduler-unit-test
       Hyperion.Scheduler.Test.FileUsagesTest
       Hyperion.Scheduler.Test.InputSummaryTest
       Hyperion.Scheduler.Test.RunUntilTest
+      Hyperion.Scheduler.Test.SharedTest
       Hyperion.Scheduler.Test.StorageStrategyTest
       Hyperion.Scheduler.Test.StoreFileTest
       Hyperion.Scheduler.Test.TaskFilesTest

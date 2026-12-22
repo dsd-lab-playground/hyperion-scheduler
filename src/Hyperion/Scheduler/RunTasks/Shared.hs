@@ -35,7 +35,8 @@ withWriteM :: (MonadConc m) => (Shared m a) -> (a -> m (a, b)) -> m b
 withWriteM (MkShared lock ref) go = RWLock.withWrite lock $ do
   value <- readIORef ref
   (value', res) <- go value
-  writeIORef ref value'
+  -- Evaluated, or every update would be left to the next reader, with its errors.
+  writeIORef ref $! value'
   pure res
 
 withRead :: (MonadConc m) => (Shared m a) -> (a -> b) -> m b

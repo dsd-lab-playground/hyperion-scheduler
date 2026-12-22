@@ -8,6 +8,7 @@ import Hyperion.Scheduler.Test.EstimateTest        qualified as EstimateTest
 import Hyperion.Scheduler.Test.FileUsagesTest      qualified as FileUsagesTest
 import Hyperion.Scheduler.Test.InputSummaryTest    qualified as InputSummaryTest
 import Hyperion.Scheduler.Test.RunUntilTest        qualified as RunUntilTest
+import Hyperion.Scheduler.Test.SharedTest          qualified as SharedTest
 import Hyperion.Scheduler.Test.StorageStrategyTest qualified as StorageStrategyTest
 import Hyperion.Scheduler.Test.StoreFileTest       qualified as StoreFileTest
 import Hyperion.Scheduler.Test.TaskFilesTest       qualified as TaskFilesTest
@@ -26,3 +27,4 @@ main = do
   StorageStrategyTest.runTest
   RunUntilTest.runTest
   FileUsagesTest.runTest
+  SharedTest.runTest
