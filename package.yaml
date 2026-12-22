@@ -106,6 +106,7 @@ tests:
     - hyperion
     - hyperion-scheduler
     - hyperion-util
+    - mtl
     - store
     - text
     - time

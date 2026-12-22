@@ -36,8 +36,9 @@ stack build
 ### Unit tests
 
 Tests for task maps (validation, replacement, placeholders, input sizes),
-statistics and estimates, and input summaries. No cluster; only the `TaskFiles`
-test touches the filesystem, in a temporary directory:
+statistics and estimates, input summaries, stored files, deadlines and the
+counts of files in use. No cluster; those that touch the filesystem do so in a
+temporary directory:
 
 ```sh
 stack test

@@ -142,6 +142,7 @@ test-suite hyperion-scheduler-unit-test
       Hyperion.Scheduler.Test.ComputeValueTest
       Hyperion.Scheduler.Test.Counted
       Hyperion.Scheduler.Test.EstimateTest
+      Hyperion.Scheduler.Test.FileUsagesTest
       Hyperion.Scheduler.Test.InputSummaryTest
       Hyperion.Scheduler.Test.RunUntilTest
       Hyperion.Scheduler.Test.StorageStrategyTest
@@ -165,6 +166,7 @@ test-suite hyperion-scheduler-unit-test
     , hyperion
     , hyperion-scheduler
     , hyperion-util
+    , mtl
     , store
     , text
     , time
