@@ -5,6 +5,7 @@
 {-# LANGUAGE MultiParamTypeClasses      #-}
 {-# LANGUAGE NoFieldSelectors           #-}
 {-# LANGUAGE OverloadedRecordDot        #-}
+{-# LANGUAGE OverloadedStrings          #-}
 {-# LANGUAGE StaticPointers             #-}
 {-# LANGUAGE TypeFamilies               #-}
 
@@ -16,7 +17,7 @@ import Bootstrap.Build                     (Variant (..))
 import Control.Exception                   (AssertionFailed (..), throwIO)
 import Control.Monad                       (guard, unless)
 import Control.Monad.State.Strict          (StateT (..), gets, modify')
-import Data.Aeson                          (ToJSON)
+import Data.Aeson                          (ToJSON (..), object, (.=))
 import Data.Binary                         (Binary)
 import Data.Map.Strict                     (Map)
 import Data.Map.Strict                     qualified as Map
@@ -131,7 +132,7 @@ newtype Precision = MkPrecision Int
   deriving newtype (Eq, Ord, Binary, ToJSON)
 
 newtype Resolver = MkResolver Int
-  deriving newtype (Eq, Ord, Binary, ToJSON)
+  deriving newtype (Eq, Ord, Binary)
 
 instance HasConfig Precision Precision where
   toConfig = id
@@ -191,3 +192,6 @@ runTest = do
     task /= chainTask (MkResolver 1) (MkPrecision 2) (MkFirstKey 1)
   check "tasks of different types with the same bytes differ" $
     task /= chainTask (MkResolver 1) (MkPrecision 1) (MkSecondKey 1)
+
+  check "the JSON of a task has its config and key, and not its resolver" $
+    toJSON task == object ["config" .= MkPrecision 1, "key" .= MkFirstKey 1]

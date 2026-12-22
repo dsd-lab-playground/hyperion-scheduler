@@ -9,6 +9,7 @@
 {-# LANGUAGE LambdaCase              #-}
 {-# LANGUAGE NoFieldSelectors        #-}
 {-# LANGUAGE OverloadedRecordDot     #-}
+{-# LANGUAGE OverloadedStrings       #-}
 {-# LANGUAGE StaticPointers          #-}
 {-# LANGUAGE TypeAbstractions        #-}
 {-# LANGUAGE TypeFamilies            #-}
@@ -30,7 +31,7 @@ import Bootstrap.Build                     (All, FList, FetchConfig (..),
 import Control.Distributed.Process         (Process)
 import Control.Monad                       (join)
 import Control.Monad.IO.Class              (MonadIO, liftIO)
-import Data.Aeson                          (ToJSON (..))
+import Data.Aeson                          (ToJSON (..), object, (.=))
 import Data.Binary                         (Binary (..))
 import Data.BinaryHash                     (hashUntyped)
 import Data.Data                           (Proxy (..))
@@ -94,7 +95,9 @@ data Task r k = MkTask
   } deriving (Generic)
 
 deriving instance (Binary k, Binary r, Binary (TaskConfig k)) => Binary (Task r k)
-deriving instance (ToJSON k, ToJSON r, ToJSON (TaskConfig k)) => ToJSON (Task r k)
+-- | Without the resolver: it can be large, and most tasks of a run share it.
+instance (ToJSON k, ToJSON (TaskConfig k)) => ToJSON (Task r k) where
+  toJSON t = object ["config" .= t.config, "key" .= t.key]
 deriving instance (Eq k, Eq r, Eq (TaskConfig k)) => Eq (Task r k)
 deriving instance (Ord k, Ord r, Ord (TaskConfig k)) => Ord (Task r k)
 
