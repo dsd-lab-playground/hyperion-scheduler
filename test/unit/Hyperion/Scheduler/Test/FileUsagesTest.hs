@@ -65,9 +65,9 @@ runTest = do
         usedOnce <- sequence [use reserved, giveBack reserved]
         givenBackTooOften <- giveBack reserved
         usedUnknown <- use unknown
-        usedBoth <- useAll [reserved, unknown]
         -- The refused changes have left the count at zero.
         usedTwice <- sequence [use reserved, use reserved, giveBack reserved, giveBack reserved]
+        usedBoth <- useAll [reserved, unknown]
         givenBackAtEnd <- giveBack reserved
         pure
           ( reservation, usedOnce, usedTwice
