@@ -9,6 +9,8 @@ module Hyperion.Scheduler.RunTasks.TaskPriority
   ( TaskPriority
   , taskPriority
   , mkTaskPriorityHelper
+  , CriticalPathPriority (..)
+  , criticalPathPriorities
   )
 where
 
@@ -16,6 +18,7 @@ import Data.Array                            qualified as Array
 import Data.Graph                            qualified as Graph
 import Data.IntMap.Strict                    (IntMap)
 import Data.IntMap.Strict                    qualified as IntMap
+import Data.List                             qualified as List
 import Data.Time.Clock                       (NominalDiffTime)
 import Hyperion.Scheduler.Task.EstimatedTask (EstimatedTask, taskMemoryEstimate,
                                               taskRuntimeEstimate)
@@ -115,21 +118,22 @@ mkTaskPriorityHelper (node:_) taskGraph = (taskGraph, criticalPathPriorityMap) w
         cpusFromMem = round $ (fromIntegral $ node.cpus * fromIntegral (taskMemoryEstimate t) :: Double) / fromIntegral node.memory
 
   criticalPathPriorityMap :: IntMap CriticalPathPriority
-  criticalPathPriorityMap = IntMap.map (CriticalPathPriority . reverse) $
-    -- Accumulate lists of critical path priorities starting from the latest tasks.
-    go (Graph.topSort taskGraph.dependencyGraph) IntMap.empty
-    where
-      go [] m = m
-      go (v:vs) m = go vs m' where
-        m' = IntMap.insert v criticalTimes m
-        -- NB: here ownCriticalTime becomes the first element.
-        -- At the end we reverse the list to make it the last one.
-        -- We do it since repeated appending may lead to poor performance. So we prepend and reverse instead.
-        -- TODO: is it important? Shall we use Data.Sequence instead?
-        criticalTimes = ownCriticalTime : revDepsCriticalTimes
-        ownCriticalTime = criticalPathTimeMap IntMap.! v
-        revDeps = taskGraph.revDependencyGraph Array.! v
-        revDepsCriticalTimes = foldr max [] $ map (m IntMap.! ) revDeps
+  criticalPathPriorityMap = criticalPathPriorities taskGraph criticalPathTimeMap
+
+-- | The 'CriticalPathPriority' of each task (see above), given each task's
+-- critical path time.
+criticalPathPriorities
+  :: TaskGraph a -> IntMap NominalDiffTime -> IntMap CriticalPathPriority
+criticalPathPriorities taskGraph criticalPathTimeMap =
+  IntMap.map CriticalPathPriority $
+  -- Topological order: a task comes after its reverse dependencies.
+  List.foldl' insertPriority IntMap.empty (Graph.topSort taskGraph.dependencyGraph)
+  where
+    insertPriority priorities v =
+      IntMap.insert v (maxRevDepPriority ++ [criticalPathTimeMap IntMap.! v]) priorities
+      where
+        maxRevDepPriority = List.foldl' max [] $
+          map (priorities IntMap.!) (taskGraph.revDependencyGraph Array.! v)
 
 taskPriority
   :: IsTask a

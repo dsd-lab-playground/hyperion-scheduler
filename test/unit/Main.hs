@@ -16,12 +16,14 @@ import Hyperion.Scheduler.Test.StoreFileTest        qualified as StoreFileTest
 import Hyperion.Scheduler.Test.TaskDistributionTest qualified as TaskDistributionTest
 import Hyperion.Scheduler.Test.TaskFilesTest        qualified as TaskFilesTest
 import Hyperion.Scheduler.Test.TaskMapTest          qualified as TaskMapTest
+import Hyperion.Scheduler.Test.TaskPriorityTest     qualified as TaskPriorityTest
 import Hyperion.Scheduler.Test.WorkerPoolTest       qualified as WorkerPoolTest
 import Hyperion.Scheduler.Test.WriteFileAtomicTest  qualified as WriteFileAtomicTest
 
 main :: IO ()
 main = do
   TaskMapTest.runTest
+  TaskPriorityTest.runTest
   EstimateTest.runTest
   InputSummaryTest.runTest
   TaskFilesTest.runTest

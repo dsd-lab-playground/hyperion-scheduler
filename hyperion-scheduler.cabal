@@ -154,6 +154,7 @@ test-suite hyperion-scheduler-unit-test
       Hyperion.Scheduler.Test.TaskDistributionTest
       Hyperion.Scheduler.Test.TaskFilesTest
       Hyperion.Scheduler.Test.TaskMapTest
+      Hyperion.Scheduler.Test.TaskPriorityTest
       Hyperion.Scheduler.Test.WorkerPoolTest
       Hyperion.Scheduler.Test.WriteFileAtomicTest
       Paths_hyperion_scheduler
