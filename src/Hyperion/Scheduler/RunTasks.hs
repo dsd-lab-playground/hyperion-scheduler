@@ -269,7 +269,7 @@ runNodeLoop
                 -- Mark input files as used, so they won't be deleted until the task finishes.
                 -- NB: this should be done now (and not in remoteRunAndUpdateNodeStatus before/after fetching)
                 -- to ensure that the Reserve request from the next `dequeueTask` will not try to delete these files.
-                _ <- checkChangeActiveUsagesResponse <$> incrementActiveFileUsages fileService (taskInputPaths t) node.address
+                checkChangeActiveUsagesResponse =<< incrementActiveFileUsages fileService (taskInputPaths t) node.address
                 (newTask, mNextTaskInQueue) <- liftIO $ atomically $ do
                   liftA2 (,) (TPrioQueue.read taskQueue) (TPrioQueue.tryPeek taskQueue)
                 notifyChangeM taskQueueNotifier
@@ -409,7 +409,7 @@ runNodeLoop
         RegisterSuccess -> pure ()
         _               -> Log.throwError $ "Failed to register output files: " ++ show (node.address, registerRes)
 
-      _ <- lift $ checkChangeActiveUsagesResponse <$>
+      lift $ checkChangeActiveUsagesResponse =<<
         decrementActiveFileUsages fileService (taskInputPaths task) node.address
 
       -- The summaries from the sizes the input files had when the task ran:
