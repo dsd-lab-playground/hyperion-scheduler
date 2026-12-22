@@ -197,12 +197,12 @@ deleteNodeWorkerPool pool = do
   let
     allWorkers = Set.fromList $ Map.keys pool.workerMap
     busy = Set.difference allWorkers idle
-  when (not $ Set.null busy) $ do
-    Log.warn "NodeWorkerPool shutdown: some workers are still busy" $
-      Set.map workerCpuIdToString busy
   -- In a process of its own, which an interrupt here does not reach. Creating
   -- it must not be interrupted either.
   stopping <- uninterruptibleMask $ \restore -> spawnLocalJob $ restore stopWorkers
+  when (not $ Set.null busy) $ do
+    Log.warn "NodeWorkerPool shutdown: some workers are still busy" $
+      Set.map workerCpuIdToString busy
   lift $ waitUntilEnded stopping
   where
     -- All at once: each can take up to 30 s if the node no longer answers.
