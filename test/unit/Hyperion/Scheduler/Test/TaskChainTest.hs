@@ -14,8 +14,8 @@ module Hyperion.Scheduler.Test.TaskChainTest where
 
 import Bootstrap.Build                     (Variant (..))
 import Control.Exception                   (AssertionFailed (..), throwIO)
-import Control.Monad                       (unless)
-import Control.Monad.State.Strict          (State, modify', runState)
+import Control.Monad                       (guard, unless)
+import Control.Monad.State.Strict          (StateT (..), gets, modify')
 import Data.Aeson                          (ToJSON)
 import Data.Binary                         (Binary)
 import Data.Map.Strict                     (Map)
@@ -43,8 +43,9 @@ check name ok = do
 -- | A layer of the graph, and a number in it.
 type Vertex = (Int, Int)
 
--- | A pseudorandom graph. A vertex needs some of the next layer and some of
--- the one after, so that it can be reached by several routes.
+-- | A pseudorandom graph. A vertex needs some of its own layer, of the next
+-- and of the one after, so that it can be reached by several routes, and from
+-- itself: a graph of real tasks has no cycles, but the walk must end anyway.
 data Graph = MkGraph
   { seed        :: Int
   , width       :: Int
@@ -69,32 +70,37 @@ randomBelow n = (`mod` n) . (`div` 65536) . foldl (\h x -> next (h * 31 + x)) 17
 isDone :: Graph -> Vertex -> Bool
 isDone g (layer, i) = randomBelow 100 [g.seed, 4, layer, i] < g.percentDone
 
--- | What a vertex needs, in the next layer and in the one after.
-needs :: Graph -> Vertex -> ([Int], [Int])
+-- | What a vertex needs, in its own layer, the next, and the one after.
+needs :: Graph -> Vertex -> [[Int]]
 needs g (layer, i)
-  | layer >= g.numLayers = ([], [])
-  | otherwise = (some 5 5, some 6 3)
+  | layer >= g.numLayers = [[], [], []]
+  | otherwise            = [some 5 2, some 6 5, some 7 3]
   where
     some salt most =
       [ randomBelow g.width [g.seed, salt, layer, i, j]
-      | j <- [1 .. randomBelow (most + 1) [g.seed, salt + 2, layer, i]]
+      | j <- [1 .. randomBelow (most + 1) [g.seed, salt + 3, layer, i]]
       ]
 
 -- | The chain of a layer. It has no end: the walk must stop by itself.
--- The state collects the vertices whose files were looked up.
-layerChain :: Graph -> Int -> TaskChain (State (Set Vertex)) Int Vertex
+-- The state collects the vertices whose files were looked up. The walk fails
+-- when it comes back to one that is not done: it could go on without end.
+layerChain :: Graph -> Int -> TaskChain (StateT (Set Vertex) Maybe) Int Vertex
 layerChain g layer = TaskNode link $
+  TaskMerge (layerChain g layer) $
   TaskMerge (layerChain g (layer + 1)) $
   TaskMerge (layerChain g (layer + 2)) emptyTaskChain
   where
     link = MkTaskLink
       { toTask       = (layer,)
       , checkCreated = \i -> do
+          let done = isDone g (layer, i)
+          again <- gets $ Set.member (layer, i)
+          guard $ done || not again
           modify' $ Set.insert (layer, i)
-          pure $ isDone g (layer, i)
-      , dependencies = \i ->
-          let (next, afterNext) = needs g (layer, i)
-          in Set.fromList $ map VLeft next <> map (VRight . VLeft) afterNext
+          pure done
+      , dependencies = \i -> Set.fromList $ concat $
+          zipWith map [VLeft, VRight . VLeft, VRight . VRight . VLeft] $
+          needs g (layer, i)
       }
 
 -- | The definition: from the root, follow the needs of all that is not done.
@@ -110,8 +116,7 @@ expected g root = (Map.fromSet edges $ Set.filter (not . isDone g) reached, reac
       | otherwise           = go (Set.insert v seen) (neededBy v <> vs)
     edges = Set.fromList . filter (not . isDone g) . neededBy
     neededBy v@(layer, _) =
-      let (next, afterNext) = needs g v
-      in map (layer + 1,) next <> map (layer + 2,) afterNext
+      [ (layer + offset, i) | (offset, is) <- zip [0 ..] (needs g v), i <- is ]
 
 -- * When two tasks are the same
 
@@ -163,14 +168,17 @@ runTest :: IO ()
 runTest = do
   let
     graphs = map randomGraph [1 .. 2000]
-    walk g = runState (toTaskEdges (layerChain g 0) 0) Set.empty
+    walk g = runStateT (toTaskEdges (layerChain g 0) 0) Set.empty
+    walks = [ (result, expected g (0, 0)) | g <- graphs, Just result <- [walk g] ]
   check "the test's graphs have tasks that several tasks need, and done ones" $
     or [ length (concatMap Set.toList edges) > Map.size edges && any (isDone g) reached
        | g <- graphs, let (edges, reached) = expected g (0, 0) ]
+  check "toTaskEdges looks up a task that is not done only once" $
+    length walks == length graphs
   check "toTaskEdges finds all that is not done, with what it needs" $
-    and [ fst (walk g) == fst (expected g (0, 0)) | g <- graphs ]
+    and [ fst found == fst wanted | (found, wanted) <- walks ]
   check "toTaskEdges looks up what it reaches, and nothing else" $
-    and [ snd (walk g) == snd (expected g (0, 0)) | g <- graphs ]
+    and [ snd found == snd wanted | (found, wanted) <- walks ]
 
   let task = chainTask (MkResolver 1) (MkPrecision 1) (MkFirstKey 1)
   check "tasks with equal contents are the same" $
