@@ -28,8 +28,7 @@
 -- 'setNumCapabilities' itself.
 module Hyperion.Scheduler.NodeSupervisor
   ( NodeSupervisor
-  , startNodeSupervisor
-  , stopNodeSupervisor
+  , withNodeSupervisor
   , runOnNodeSupervisor
   ) where
 
@@ -46,17 +45,15 @@ import Control.Distributed.Process   (DidSpawn (..), MonitorRef, Process,
                                       SendPortId, getSelfNode, getSelfPid, kill,
                                       liftIO, link, match, matchChan, matchIf,
                                       monitor, newChan, processNodeId,
-                                      receiveChan, receiveChanTimeout,
-                                      receiveTimeout, receiveWait, send,
-                                      sendChan, sendPortId, sendPortProcessId,
-                                      spawnAsync, spawnLocal, unClosure, unlink,
-                                      unmonitor)
+                                      receiveChan, receiveTimeout, receiveWait,
+                                      send, sendChan, sendPortId,
+                                      sendPortProcessId, spawnAsync, spawnLocal,
+                                      unClosure, unlink, unmonitor)
 import Control.Exception             (Exception, SomeException)
 import Control.Monad                 (forM, forM_, forever, join, replicateM_,
                                       void, when)
 import Control.Monad.Catch           (bracket, onException, throwM, try)
 import Control.Monad.Extra           (unlessM, whenM)
-import Control.Monad.Trans           (lift)
 import Data.Binary                   (Binary)
 import Data.ByteString.Lazy          (ByteString)
 import Data.IORef                    (IORef, modifyIORef', newIORef, readIORef,
@@ -76,10 +73,11 @@ import Hyperion                      (Closure, Dict (..),
                                       getWorkerStaticConfig, remoteEvalOnWorker,
                                       withWorker)
 import Hyperion.Command              (hyperionWorkerCommand)
+import Hyperion.Job                  (timeForJobWorkerToConnect)
 import Hyperion.Log                  qualified as Log
 import Hyperion.OsPath               (OsPath)
 import Hyperion.OsString             (OsString, toString)
-import Hyperion.Scheduler.RemoteUtil (spawnLocalJob)
+import Hyperion.Scheduler.RemoteUtil (withRemoteService)
 import Hyperion.Util                 (myExecutable, tryLogException)
 import System.CPUTime                (getCPUTime)
 import System.Exit                   (ExitCode (..))
@@ -104,32 +102,17 @@ data CancelRequest = CancelRequest SendPortId
 data SupervisorMessage
   = RunTask Int TaskRequest
   | CancelTask SendPortId
-  | StopSupervisor (SendPort ())
+  | StopSupervisor
   deriving (Generic, Binary)
 
--- | Start the supervisor on the node at the given address, with one CPU slot
--- per log path.
-startNodeSupervisor :: WorkerAddr -> [OsPath] -> Job NodeSupervisor
-startNodeSupervisor addr logPaths = do
-  (startupPort, startupReplies) <- lift newChan
-  job <- spawnLocalJob $ remoteEvalOnWorker addr $
-    static supervisorMain `cAp` cPure logPaths `cAp` cPure startupPort
-  pid <- lift $ bracket (monitor job) unmonitor $ \ref -> receiveWait
-    [ matchChan startupReplies pure
-    , matchIf (isDeathOf ref) $ \(ProcessMonitorNotification _ _ reason) ->
-        Log.throwError $ "NodeSupervisor did not start: " <> show reason
-    ]
-  Log.info "Started NodeSupervisor" (addr, pid)
-  pure $ NodeSupervisor pid
-
--- | Stop the supervisor, and wait up to 30 s for it to shut its workers down.
-stopNodeSupervisor :: NodeSupervisor -> Process ()
-stopNodeSupervisor (NodeSupervisor pid) = do
-  (donePort, done) <- newChan
-  send pid $ StopSupervisor donePort
-  receiveChanTimeout 30_000_000 done >>= \case
-    Just () -> pure ()
-    Nothing -> Log.warn "NodeSupervisor did not stop in time" pid
+-- | Run the action with a supervisor on the node at the given address, with one
+-- CPU slot per log path. It shuts its workers down when it stops.
+withNodeSupervisor :: WorkerAddr -> [OsPath] -> (NodeSupervisor -> Job a) -> Job a
+withNodeSupervisor addr logPaths go =
+  withRemoteService ("NodeSupervisor on " <> show addr) (remoteEvalOnWorker addr)
+    (\startupPort -> static supervisorMain `cAp` cPure logPaths `cAp` cPure startupPort)
+    (`send` StopSupervisor)
+    (go . NodeSupervisor)
 
 -- | Run the closure on a fresh worker of the given CPU slot. Throws if the
 -- closure throws or a process involved dies. If interrupted, the supervisor
@@ -148,8 +131,8 @@ runOnNodeSupervisor (NodeSupervisor pid) slot closure = do
           pure $ Left $ "NodeSupervisor died: " <> show reason
       ]
     `onException` send pid (CancelTask (requestId request))
-  let failed err =
-        Log.throwError $ "Task failed on slot " <> show slot <> ": " <> err
+  let failed err = Log.throwError $
+        "Task failed on slot " <> show slot <> " of " <> show pid <> ": " <> err
   either failed pure reply
 
 -- * The supervisor
@@ -200,7 +183,7 @@ supervisorMain logPaths startupPort = do
       CancelTask rid -> do
         cancel st rid
         loop
-      StopSupervisor donePort -> do
+      StopSupervisor -> do
         Log.text "Stopping NodeSupervisor"
         liftIO $ do
           wall <- subtract startTime <$> getMonotonicTime
@@ -212,7 +195,6 @@ supervisorMain logPaths startupPort = do
             (wall, cpu :: Double, caps, waits)
         forM_ slots unlink
         stopAll slots
-        sendChan donePort ()
   loop
 
 -- | Kill the processes and wait up to 10 s for them to exit.
@@ -416,7 +398,7 @@ slotLauncher workerCommand starting = WorkerLauncher
         writeIORef terminated True
         terminateProcess handle)
   , overrideToLogPath = Nothing
-  , connectionTimeout = Just 300
+  , connectionTimeout = Just timeForJobWorkerToConnect
   , onRemoteError     = \e _ -> throwM e
   , storeCancelAction = emptyStoreCancelAction
   , onServiceExit     = emptyOnServiceExit

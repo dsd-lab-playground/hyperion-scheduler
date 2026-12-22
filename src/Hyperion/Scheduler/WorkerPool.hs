@@ -4,6 +4,7 @@
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE RecordWildCards       #-}
 {-# LANGUAGE StaticPointers        #-}
 
 -- | WorkerPool creates one TWorker per CPU, for all nodes.
@@ -37,7 +38,9 @@ import Control.Concurrent.MVar.Strict     (MVar, modifyMVar_, newMVar, putMVar,
                                            readMVar, takeMVar, tryPutMVar)
 import Control.DeepSeq                    (NFData)
 import Control.Monad                      (forM, replicateM, when)
-import Control.Monad.Catch                (MonadMask, bracket, bracketOnError)
+import Control.Monad.Catch                (MonadMask, bracket, bracketOnError,
+                                           finally)
+import Control.Monad.Cont                 (ContT (..), evalContT)
 import Control.Monad.Reader               (asks)
 import Control.Monad.Trans                (MonadIO, lift, liftIO)
 import Data.Binary
@@ -50,8 +53,7 @@ import Data.Typeable                      (Typeable)
 import GHC.Clock                          (getMonotonicTimeNSec)
 import Hyperion                           (Closure, Dict (..), Job, JobEnv (..),
                                            Process, ProgramInfo (..),
-                                           Static (..), WorkerAddr, cAp,
-                                           remoteEvalOnWorkerWithCustomLog)
+                                           Static (..), WorkerAddr, cAp)
 import Hyperion.Log                       qualified as Log
 import Hyperion.OsPath                    (OsPath, dropExtension, (<.>), (</>))
 import Hyperion.OsString                  (OsString, fromString)
@@ -59,15 +61,14 @@ import Hyperion.Scheduler.ConcurrentQueue (ConcurrentQueue, flushQueue,
                                            newQueue, readQueue, writeQueue)
 import Hyperion.Scheduler.FilePath        (getAddr)
 import Hyperion.Scheduler.NodeSupervisor  (NodeSupervisor, runOnNodeSupervisor,
-                                           startNodeSupervisor,
-                                           stopNodeSupervisor)
+                                           withNodeSupervisor)
+import Hyperion.Scheduler.RemoteUtil      (RemoteService (..))
 import Hyperion.Scheduler.ReusableWorker  (ReusableWorker (..),
                                            deleteReusableWorker,
                                            runOnReusableWorker,
                                            spawnRemoteReusableWorker)
 import Hyperion.Scheduler.Types           (Node (..))
 import Hyperion.Util                      (sanitizeFileString)
-import System.Environment                 (lookupEnv)
 
 data WorkerCpuId = WorkerCpuId
   { addr  :: WorkerAddr
@@ -84,12 +85,12 @@ data TWorker = TWorker
   { workerId          :: WorkerCpuId
   , logPath           :: OsPath
   -- ReusableWorker is lazily initialized.
-  , reusableWorkerVar :: MVar (Maybe ReusableWorker)
-  -- The node's supervisor, which launches this CPU's workers, if any.
-  , supervisor        :: Maybe NodeSupervisor
+  , reusableWorkerVar :: MVar (Maybe RemoteService)
+  -- The node's supervisor, which launches this CPU's workers.
+  , supervisor        :: NodeSupervisor
   }
 
-newTWorker :: WorkerCpuId -> OsPath -> Maybe NodeSupervisor -> Job TWorker
+newTWorker :: WorkerCpuId -> OsPath -> NodeSupervisor -> Job TWorker
 newTWorker workerId logPath supervisor = do
   reusableWorkerVar <- liftIO $ newMVar Nothing
   return $ TWorker workerId logPath reusableWorkerVar supervisor
@@ -115,10 +116,8 @@ modifyMVarMasked_ mVar go =
 toReusableWorker :: TWorker -> Job ReusableWorker
 toReusableWorker w =
   modifyMVarMasked w.reusableWorkerVar $ \mWorker -> do
-    worker <- case mWorker of
-      Just worker' -> pure worker'
-      Nothing      -> spawnRemoteReusableWorker w.workerId.addr $ Just w.logPath
-    pure (Just worker, worker)
+    service <- maybe (spawnRemoteReusableWorker w.workerId.addr w.logPath) pure mWorker
+    pure (Just service, ReusableWorker service.pid)
 
 deleteTWorker :: TWorker -> Job ()
 deleteTWorker w =
@@ -128,17 +127,13 @@ deleteTWorker w =
       Nothing     -> pure ()
     pure Nothing
 
--- | Run a closure on a new worker process, launched by the node's
--- supervisor if there is one, or else by the master.
+-- | Run a closure on a new worker process, launched by the node's supervisor.
 remoteRunOnNewWorker
   :: (Typeable a, Static (Binary a))
   => TWorker -> Closure (Process a) -> Job a
-remoteRunOnNewWorker w closure = case w.supervisor of
-  Just supervisor -> lift $ decode <$>
-    runOnNodeSupervisor supervisor w.workerId.cpuId
-      (static encodeResult `cAp` closureDict `cAp` closure)
-  Nothing ->
-    remoteEvalOnWorkerWithCustomLog (const w.logPath) w.workerId.addr closure
+remoteRunOnNewWorker w closure = lift $ decode <$>
+  runOnNodeSupervisor w.supervisor w.workerId.cpuId
+    (static encodeResult `cAp` closureDict `cAp` closure)
 
 encodeResult :: Dict (Binary a) -> Process a -> Process ByteString
 encodeResult Dict = fmap encode
@@ -167,7 +162,6 @@ data Stats = Stats
 
 data NodeWorkerPool = NodeWorkerPool
   { workerMap   :: Map WorkerCpuId TWorker
-  , supervisor  :: Maybe NodeSupervisor
   , idleWorkers :: ConcurrentQueue WorkerCpuId
   -- Total CPU time for all finished jobs
   , cpuTimeVar  :: MVar TimeNanoSec
@@ -179,27 +173,19 @@ getLogPath logDir wId = logDir </> wId' <.> "log" where
   -- TODO: check that different nodes have different paths?
   wId' = sanitizeFileString $ workerCpuIdToString wId
 
-newNodeWorkerPool :: WorkerAddr -> Int -> OsPath -> Job NodeWorkerPool
-newNodeWorkerPool addr maxWorkers logDir = do
-  let
-    ids = map (WorkerCpuId addr) [0 .. maxWorkers - 1]
-  useSupervisor <- liftIO $ (/= Just "0") <$> lookupEnv nodeSupervisorsVar
-  supervisor <- if useSupervisor
-    then Just <$> startNodeSupervisor addr (map (getLogPath logDir) ids)
-    else pure Nothing
-  workerMap <- fmap Map.fromList $ forM ids $ \w -> do
-    tWorker <- newTWorker w (getLogPath logDir w) supervisor
-    return (w, tWorker)
-  liftIO $ do
-    idle <- newQueue
-    mapM_ (writeQueue idle) ids
-    cpuTimeVar <- newMVar 0
-    return $ NodeWorkerPool workerMap supervisor idle cpuTimeVar
-
--- | Set to @0@ to launch task workers from the master instead of from a
--- 'NodeSupervisor' on each node.
-nodeSupervisorsVar :: String
-nodeSupervisorsVar = "HYPERION_SCHEDULER_NODE_SUPERVISORS"
+withNodeWorkerPool :: OsPath -> Node -> (NodeWorkerPool -> Job a) -> Job a
+withNodeWorkerPool logDir node go =
+  withNodeSupervisor node.address (map (getLogPath logDir) ids) $ \supervisor ->
+    bracket (newNodeWorkerPool supervisor) deleteNodeWorkerPool go
+  where
+    ids = map (WorkerCpuId node.address) [0 .. node.cpus - 1]
+    newNodeWorkerPool supervisor = do
+      workers <- forM ids $ \w -> newTWorker w (getLogPath logDir w) supervisor
+      liftIO $ do
+        idleWorkers <- newQueue
+        mapM_ (writeQueue idleWorkers) ids
+        cpuTimeVar <- newMVar 0
+        pure NodeWorkerPool { workerMap = Map.fromList (zip ids workers), .. }
 
 deleteNodeWorkerPool :: NodeWorkerPool -> Job ()
 deleteNodeWorkerPool pool = do
@@ -211,47 +197,29 @@ deleteNodeWorkerPool pool = do
     Log.warn "NodeWorkerPool shutdown: some workers are still busy" $
       Set.map workerCpuIdToString busy
   mapM_ deleteTWorker $ Map.elems pool.workerMap
-  mapM_ (lift . stopNodeSupervisor) pool.supervisor
 
 
 -- WorkerPool
 
-data WorkerPool = WorkerPool
-  { nodeMap :: Map WorkerAddr NodeWorkerPool
-  , logDir  :: OsPath
-  }
+newtype WorkerPool = WorkerPool
+  { nodeMap :: Map WorkerAddr NodeWorkerPool }
 
-newWorkerPool :: [Node] -> Job WorkerPool
-newWorkerPool nodes = do
+withWorkerPool :: [Node] -> (WorkerPool -> Job a) -> Job a
+withWorkerPool nodes go = do
   -- 'Log.getLogFile' is unset when logs go to stderr, e.g. under 'runJobLocal'.
   programLogDir <- asks ((.programLogDir) . jobProgramInfo)
   maybeLogFile <- Log.getLogFile
   let logDir = maybe (programLogDir </> "workers") dropExtension maybeLogFile
-  nodeMap <- fmap Map.fromList $
-    forM nodes $ \node -> do
-      pool <- newNodeWorkerPool node.address node.cpus logDir
-      return (node.address, pool)
-  return $ WorkerPool nodeMap logDir
-
-withWorkerPool :: [Node] -> (WorkerPool -> Job a) -> Job a
-withWorkerPool nodes go = bracket acquire release go' where
-  acquire = do
-    startTime <- liftIO getMonotonicTimeNSec
-    pool <- newWorkerPool nodes
-    return (startTime, pool)
-
-  release :: (TimeNanoSec, WorkerPool) -> Job ()
-  release (startTime, pool) = do
-    endTime <- liftIO getMonotonicTimeNSec
-    let
-      nodePools :: [NodeWorkerPool]
-      nodePools = Map.elems pool.nodeMap
-      getNodeCpuTime n = liftIO $ readMVar n.cpuTimeVar
-    cpuTime <- sum <$> mapM getNodeCpuTime nodePools
-    liftIO $ printStats cpuTime startTime endTime
-    mapM_ deleteNodeWorkerPool nodePools
-
-  go' (_, pool) = go pool
+  startTime <- liftIO getMonotonicTimeNSec
+  evalContT $ do
+    nodePools <- forM nodes $ \node -> ContT $ withNodeWorkerPool logDir node
+    let nodeMap = Map.fromList $ zip (map (.address) nodes) nodePools
+    lift $ go (WorkerPool nodeMap) `finally` reportUse startTime nodePools
+  where
+  reportUse startTime nodePools = liftIO $ do
+    endTime <- getMonotonicTimeNSec
+    cpuTime <- sum <$> mapM (readMVar . (.cpuTimeVar)) nodePools
+    printStats cpuTime startTime endTime
 
   printStats :: TimeNanoSec -> TimeNanoSec -> TimeNanoSec -> IO ()
   printStats cpuTime startTime endTime = do

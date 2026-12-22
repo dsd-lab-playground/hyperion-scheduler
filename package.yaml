@@ -101,6 +101,7 @@ tests:
     - bootstrap-build
     - containers
     - directory
+    - distributed-process
     - exceptions
     - filepath
     - hyperion

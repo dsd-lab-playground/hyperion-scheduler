@@ -51,6 +51,7 @@ import Control.Monad                               (forM, forever, when)
 import Control.Monad.Catch                         (SomeException, bracket,
                                                     bracket_, catch, finally,
                                                     throwM, try)
+import Control.Monad.Cont                          (ContT (..), evalContT)
 import Control.Monad.IO.Class                      (liftIO)
 import Control.Monad.Trans                         (lift)
 import Data.Binary                                 (Binary, Word64)
@@ -72,8 +73,7 @@ import Hyperion.OsPath                             (OsPath, splitFileName,
                                                     takeDirectory)
 import Hyperion.Scheduler.FileService.RetryTimeout (RetryTimeoutPolicy (..),
                                                     runWithRetryTimeout)
-import Hyperion.Scheduler.RemoteUtil               (Service (..),
-                                                    startRemoteService)
+import Hyperion.Scheduler.RemoteUtil               (withRemoteService)
 import Hyperion.Scheduler.TPrioQueue               (TPrioQueue (..))
 import Hyperion.Scheduler.TPrioQueue               qualified as TPrioQueue
 import Hyperion.Scheduler.Types                    (Bytes, FileSize (..))
@@ -105,20 +105,9 @@ instance Static (Binary FileSenderConfig) where
 
 -- RAII wrapper for starting FileSender on each worker
 withFileSenders :: FileSenderConfig -> [WorkerAddr] -> (FileSenders -> Job a) -> Job a
-withFileSenders config nodes = bracket acquire release where
-
-  acquire :: Job FileSenders
-  acquire = do
-    senders <- forM nodes $ \node -> do
-      sender <- startFileSender config node
-      return (node, sender)
-    return $ FileSenders $ Map.fromList senders
-
-  release :: FileSenders -> Job ()
-  release (FileSenders senderMap) = do
-    mapM_ (lift . shutdown') $ Map.elems senderMap
-
-  shutdown' (FileSender _ pid) = shutdown pid
+withFileSenders config nodes go = evalContT $ do
+  senders <- forM nodes $ \node -> ContT $ withFileSender config node
+  lift $ go $ FileSenders $ Map.fromList $ zip nodes senders
 
 -- FileSender implementation
 
@@ -163,12 +152,6 @@ instance Static (Binary FileSender) where
 
 -- FileSender implementation
 
-instance Service FileSender  where
-  type RequestType FileSender = Request
-  type ResponseType FileSender = Response
-  type StartupResponseType FileSender = StartupResponse
-  getServiceProcessId = id
-
 -- Returned by getMonotonicTimeNSec
 type TimeStamp = Word64
 
@@ -183,17 +166,12 @@ data Response = FileDoesNotExist | Chunk B.ByteString | EndOfFile | FileSenderEr
 -- Message sent by FileSender upon creation
 type StartupResponse = ProcessId
 
-startFileSender :: FileSenderConfig -> WorkerAddr -> Job FileSender
-startFileSender config node = do
-  let
-    getClosure startupResponseSendPort =
-      static fileSenderMainLoop
-        `cAp` cPure config
-        `cAp` cPure startupResponseSendPort
-
-  Log.info "Start remote FileSender" node
-  pid <- startRemoteService @FileSender node getClosure
-  return $ FileSender node pid
+withFileSender :: FileSenderConfig -> WorkerAddr -> (FileSender -> Job a) -> Job a
+withFileSender config node go =
+  withRemoteService ("FileSender on " <> show node) (remoteEvalOnWorker node)
+    (\startupPort -> static fileSenderMainLoop `cAp` cPure config `cAp` cPure startupPort)
+    shutdown
+    (go . FileSender node)
 
 -- Shortcut for atomic modifyTVar'
 updateTVar :: TVar a -> (a -> a) -> Process ()

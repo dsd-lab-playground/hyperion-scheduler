@@ -7,6 +7,7 @@
 {-# LANGUAGE OverloadedStrings          #-}
 {-# LANGUAGE RankNTypes                 #-}
 {-# LANGUAGE StaticPointers             #-}
+{-# LANGUAGE TupleSections              #-}
 {-# LANGUAGE TypeFamilies               #-}
 
 -- | NodeLocalFileManager is running on a node.
@@ -69,8 +70,9 @@ import Control.Distributed.Process.ManagedProcess  (StatelessHandler,
 import Control.Monad                               (filterM, forM, forever,
                                                     guard, when)
 import Control.Monad.Catch                         (SomeException, bracket,
-                                                    bracket_, finally, try,
-                                                    tryJust)
+                                                    bracket_, catch, finally,
+                                                    throwM, try, tryJust)
+import Control.Monad.Cont                          (ContT (..), evalContT)
 import Control.Monad.IO.Class                      (MonadIO, liftIO)
 import Control.Monad.Trans                         (lift)
 import Data.Binary                                 (Binary)
@@ -107,11 +109,7 @@ import Hyperion.Scheduler.FileService.FileSender   (FileSender,
 import Hyperion.Scheduler.FileService.FileSender   qualified as FileSender
 import Hyperion.Scheduler.FileService.RetryTimeout (RetryTimeoutPolicy (..))
 import Hyperion.Scheduler.FileService.RetryTimeout qualified as RetryTimeout
-import Hyperion.Scheduler.RemoteUtil               (RequestType, ResponseType,
-                                                    Service (..),
-                                                    StartupResponseType,
-                                                    getServiceProcessId,
-                                                    startRemoteService)
+import Hyperion.Scheduler.RemoteUtil               (withRemoteService)
 import Hyperion.Scheduler.ReusableWorker           (ReusableWorker (..),
                                                     getNodeId,
                                                     runOnReusableWorker,
@@ -222,17 +220,10 @@ withNodeLocalFileManagers
   -> [(WorkerAddr, NodeLocalFileManagerConfig)]
   -> (NodeLocalFileManagers -> Job a)
   -> Job a
-withNodeLocalFileManagers fileSenders nodesConfig = bracket acquire release where
-  acquire = do
-    managers <- forM nodesConfig $ \(node, config) -> do
-      manager <- startFileManager config fileSenders node
-      return (node, manager)
-    return $ NodeLocalFileManagers $ Map.fromList managers
-
-  release (NodeLocalFileManagers managerMap) = do
-    mapM_ shutdown' $ Map.elems managerMap
-
-  shutdown' manager = lift $ shutdown manager.pid
+withNodeLocalFileManagers fileSenders nodesConfig go = evalContT $ do
+  managers <- forM nodesConfig $ \(node, config) ->
+    fmap (node,) $ ContT $ withFileManager config fileSenders node
+  lift $ go $ NodeLocalFileManagers $ Map.fromList managers
 
 
 -- Implementation
@@ -283,12 +274,6 @@ data Response
 -- Message sent by NodeLocalFileManager upon creation
 type StartupResponse = ProcessId
 
-instance Service NodeLocalFileManager  where
-    type RequestType NodeLocalFileManager = Request
-    type ResponseType NodeLocalFileManager = Response
-    type StartupResponseType NodeLocalFileManager = StartupResponse
-    getServiceProcessId = id
-
 -- TODO orphan class instance, move to Hyperion.WorkerCpuPool
 instance Static (Binary WorkerAddr) where
   closureDict = static Dict
@@ -301,17 +286,16 @@ sendRequestAndGetResponse manager request = do
   cast manager.pid $ request responseSendPort
   receiveChan responseReceivePort
 
-startFileManager :: NodeLocalFileManagerConfig -> FileSenders -> WorkerAddr -> Job NodeLocalFileManager
-startFileManager config fileSenders node = do
-  let
-    getClosure startupResponseSendPort =
-      static mainLoop
-      `cAp` cPure config
-      `cAp` cPure fileSenders
-      `cAp` cPure startupResponseSendPort
-  Log.info "Start remote NodeLocalFileManager" node
-  pid <- startRemoteService @NodeLocalFileManager node getClosure
-  return $ NodeLocalFileManager config node pid
+withFileManager
+  :: NodeLocalFileManagerConfig -> FileSenders -> WorkerAddr
+  -> (NodeLocalFileManager -> Job a)
+  -> Job a
+withFileManager config fileSenders node go =
+  withRemoteService ("NodeLocalFileManager on " <> show node) (remoteEvalOnWorker node)
+    (\startupPort ->
+      static mainLoop `cAp` cPure config `cAp` cPure fileSenders `cAp` cPure startupPort)
+    shutdown
+    (go . NodeLocalFileManager config node)
 
 -- Statistics
 
@@ -1120,8 +1104,15 @@ downloadNodeLoop fileSender config activeDownloadRequestsVar queue = do
 
     doDownload :: TimeStamp -> String -> OsPath -> TWorkerPool -> TVar (Maybe DownloadFileResult) -> Process ()
     doDownload timeStamp description filePath workerPool resVar = do
-      res <- withAnyWorker workerPool $ downloadOnWorker timeStamp description filePath
-      liftIO $ atomically $ writeTVar resVar $ Just res
+      res <- withAnyWorker workerPool (downloadOnWorker timeStamp description filePath)
+        -- For example, the ReusableWorker is lost. The fetch waits for this answer.
+        `catch` \(e :: SomeException) -> do
+          Log.err $ description <> " failed: " <> show e
+          answer DownloadError
+          throwM e
+      answer res
+      where
+        answer = liftIO . atomically . writeTVar resVar . Just
 
     checkIsLess countVar maybeMaxCount = case maybeMaxCount of
         Just maxCount -> do

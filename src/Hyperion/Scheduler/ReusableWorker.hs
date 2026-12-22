@@ -11,8 +11,7 @@ module Hyperion.Scheduler.ReusableWorker where
 import Control.DeepSeq                            (NFData)
 import Control.Distributed.Process                (NodeId, Process, ProcessId,
                                                    SendPort, getSelfPid, link,
-                                                   newChan, processNodeId,
-                                                   receiveChan, sendChan,
+                                                   processNodeId, sendChan,
                                                    spawnLocal, unlink)
 import Control.Distributed.Process.Extras.Time    (Delay (..))
 import Control.Distributed.Process.ManagedProcess
@@ -23,11 +22,14 @@ import Data.Typeable                              (Typeable)
 import GHC.Generics                               (Generic)
 import Hyperion                                   (Closure, Dict (..), Job,
                                                    Static (..), WorkerAddr, cAp,
-                                                   cPure, remoteEvalOnWorker,
+                                                   cPure,
                                                    remoteEvalOnWorkerWithCustomLog)
 import Hyperion.Log                               qualified as Log
 import Hyperion.OsPath                            (OsPath)
-import Hyperion.Scheduler.RemoteUtil              (callOnNode, spawnLocalJob)
+import Hyperion.Scheduler.RemoteUtil              (RemoteService (..),
+                                                   callOnNode,
+                                                   startRemoteService,
+                                                   stopRemoteService)
 
 data ReusableWorker = ReusableWorker ProcessId
   deriving (Generic, Binary, Eq, Show, Ord, NFData)
@@ -51,19 +53,14 @@ withLocalReusableWorker = bracket acquire release where
   release (ReusableWorker pid) = shutdown pid
 
 
-spawnRemoteReusableWorker :: WorkerAddr -> Maybe OsPath -> Job ReusableWorker
-spawnRemoteReusableWorker workerAddr mLogPath = do
-  (sendPort, receivePort) <- lift $ newChan
-  let
-    remoteEval = case mLogPath of
-      Just logPath -> remoteEvalOnWorkerWithCustomLog (const logPath)
-      Nothing      -> remoteEvalOnWorker
-  _ <- spawnLocalJob $ remoteEval workerAddr $
-    static startReusableWorker `cAp` cPure sendPort
-  workerPid <- lift $ receiveChan receivePort
-  lift $ link workerPid
-  Log.info "Spawned ReusableWorker" (workerAddr, workerPid)
-  return $ ReusableWorker workerPid
+-- | Start a service that is a 'ReusableWorker'.
+spawnRemoteReusableWorker :: WorkerAddr -> OsPath -> Job RemoteService
+spawnRemoteReusableWorker workerAddr logPath = do
+  service <- startRemoteService ("ReusableWorker on " <> show workerAddr)
+    (remoteEvalOnWorkerWithCustomLog (const logPath) workerAddr)
+    (\startupPort -> static startReusableWorker `cAp` cPure startupPort)
+  lift $ link service.pid
+  pure service
 
   where
   startReusableWorker :: SendPort ProcessId -> Process ()
@@ -73,12 +70,12 @@ spawnRemoteReusableWorker workerAddr mLogPath = do
     sendChan sendPort selfPid
     workerMain
 
-deleteReusableWorker :: ReusableWorker -> Process ()
-deleteReusableWorker w@(ReusableWorker pid) = do
+deleteReusableWorker :: RemoteService -> Process ()
+deleteReusableWorker service = do
   -- TODO for debug
-  Log.info "deleteReusableWorker" w
-  unlink pid
-  shutdown pid
+  Log.info "deleteReusableWorker" service.pid
+  unlink service.pid
+  stopRemoteService shutdown service
 
 -- TODO actually use server to have more control of the tasks?
 runOnReusableWorker
