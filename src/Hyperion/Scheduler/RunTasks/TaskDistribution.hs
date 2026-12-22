@@ -7,6 +7,7 @@
 
 module Hyperion.Scheduler.RunTasks.TaskDistribution where
 
+import Control.Monad.Catch                   (MonadThrow)
 import Data.List                             qualified as List
 import Data.Map.Strict                       (Map)
 import Data.Map.Strict                       qualified as Map
@@ -25,6 +26,9 @@ import Hyperion.Scheduler.Task.EstimatedTask (EstimatedTask, taskInputs,
                                               taskMemoryEstimate, taskOutputs,
                                               taskRuntimeEstimate)
 import Hyperion.Scheduler.Task.IsTask        (IsTask (..), RunStage (..), Tag)
+import Hyperion.Scheduler.Task.TaskMap       (validateQueuedMinThreads)
+import Hyperion.Scheduler.TaskGraph          (TaskGraph)
+import Hyperion.Scheduler.TaskGraph          qualified as TaskGraph
 import Hyperion.Scheduler.Types              (FileSize, Node (..), NumCPUs,
                                               schedulingEstimate)
 
@@ -89,7 +93,6 @@ taskLocalFileSizeMap config t =
 -- | Why no node could run a task even when that node is otherwise empty.
 data Unschedulable
   = ExceedsNodeMemory
-  | ExceedsNodeCpus
   | ExceedsNodeLocalStorage
   deriving (Eq, Ord, Show, Enum, Bounded)
 
@@ -99,9 +102,6 @@ describeUnschedulable = \case
     "estimate more memory than any node has. The estimate is capped at the \
     \node's memory so the task still runs, but that cap is a guess and the \
     \task may be killed for running out of memory"
-  ExceedsNodeCpus ->
-    "require a larger minThreads than any node has CPUs, so no node can ever \
-    \accept them and the run will stall"
   ExceedsNodeLocalStorage ->
     "need more node-local storage than any node has, so no node can ever \
     \accept them and the run will stall"
@@ -110,10 +110,11 @@ describeUnschedulable = \case
 -- that the cause is named rather than inferred from a stall. Deduplicated, so
 -- there is one entry per task type rather than per task.
 --
--- Only 'ExceedsNodeCpus' and 'ExceedsNodeLocalStorage' actually prevent
--- allocation. 'canHandleTask' caps memory at the node's own, so an oversized
--- memory estimate is scheduled regardless; it is reported because that cap is
--- optimistic, not because it blocks.
+-- Only 'ExceedsNodeLocalStorage' actually prevents allocation. 'canHandleTask'
+-- caps memory at the node's own, so an oversized memory estimate is scheduled
+-- regardless; it is reported because that cap is optimistic, not because it
+-- blocks. A task with too large a minThreads is not reported here: it is an
+-- error of 'distributeInitialTasks'.
 unschedulableTaskTags
   :: IsTask a
   => Config
@@ -129,12 +130,10 @@ unschedulableTaskTags config nodes tasks = case nodes of
     ]
   where
     largestMemory       = maximum $ map (.memory) nodes
-    largestCpus         = maximum $ map (.cpus) nodes
     largestLocalStorage = maximum $ map (.localStorageSize) nodes
 
     reasonsFor t = concat
       [ [ExceedsNodeMemory | taskMemoryEstimate t > largestMemory]
-      , [ExceedsNodeCpus | taskMinThreads InitialRun t > largestCpus]
       , [ExceedsNodeLocalStorage | localStorageNeededBy t > largestLocalStorage]
       ]
 
@@ -368,6 +367,25 @@ allocScore e0 node = integrateAlloc integrand
       totalCpus * (1 - efficiency totalCpus) - freeCpus * (1 - efficiency freeCpus)
     integrand inUseCpus = relativeComputationRate (totalCpus - fromIntegral inUseCpus)
 
+-- | The tasks that each node starts with, and the independent tasks left for
+-- the queue. It is an error if a task that will start from the queue, now or
+-- later, needs more threads than any node has ('validateQueuedMinThreads').
+distributeInitialTasks
+  :: (IsTask a, Ord k, MonadThrow m)
+  => Config
+  -> [Node]
+  -> TaskGraph (EstimatedTask a)
+  -> (EstimatedTask a -> k)
+  -> m (Map Node (CPUAllocation (EstimatedTask a)), [EstimatedTask a])
+distributeInitialTasks config nodes taskGraph taskPriority = do
+  validateQueuedMinThreads nodes $ Set.toList $
+    TaskGraph.keys taskGraph `Set.difference` foldMap Map.keysSet initialAllocs
+  pure (initialAllocs, moreIndependentTasks)
+  where
+    (initialAllocs, moreIndependentTasks) =
+      distributeTasksToNodesWithScores 0.75 config nodes
+        (TaskGraph.independentKeys taskGraph) taskPriority
+
 -- | For each task, choose the node that can handle the task with the
 -- lowest completion time and assign that task to that
 -- node. Reallocate cpus on the node to optimize the completion
@@ -391,17 +409,7 @@ distributeTasksToNodesWithScores e0 config nodes taskSet taskPriority =
   case (sortedTaskList, nodes) of
     ([], _)     -> (Map.empty, [])
     (tasks, []) -> (Map.empty, tasks)
-    (task0 : _, node0 : _)
-      | canHandleTask config task0 (node0, Map.empty) ->
-        go sortedTaskList (Map.fromList [(n, Map.empty) | n <- nodes])
-      | otherwise ->
-        error $ concat
-        [ "First node cannot handle first task"
-        , ": taskMemory: ", show (taskMemoryCapped node0.memory task0)
-        , ", taskMinThreads: ", show (taskMinThreads InitialRun task0)
-        , ", taskLocalFileSize: ", show (sum $ Map.elems $ taskLocalFileSizeMap config task0)
-        , ", node: ", show node0
-        ]
+    _           -> go sortedTaskList (Map.fromList [(n, Map.empty) | n <- nodes])
   where
     -- Sort from largest to lowest priority
     sortedTaskList = List.sortOn (Down . taskPriority) $ Set.toList taskSet

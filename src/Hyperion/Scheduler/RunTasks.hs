@@ -15,8 +15,8 @@ module Hyperion.Scheduler.RunTasks
 )
 where
 
-import Control.Concurrent.STM                       (TVar, atomically, check,
-                                                     newTVarIO, readTVar,
+import Control.Concurrent.STM                       (TVar, atomically,
+                                                     newTVarIO, readTVar, retry,
                                                      writeTVar)
 import Control.Concurrent.Utils                     (Lock, mkExclusiveLock,
                                                      withLock)
@@ -84,7 +84,7 @@ import Hyperion.Scheduler.RunTasks.Shared           (Shared (..), newShared,
 import Hyperion.Scheduler.RunTasks.Shared           qualified as Shared
 import Hyperion.Scheduler.RunTasks.TaskDistribution (CPUAllocation,
                                                      allocateCpusToTasks,
-                                                     distributeTasksToNodesWithScores)
+                                                     distributeInitialTasks)
 import Hyperion.Scheduler.RunTasks.TaskPriority     (TaskPriority,
                                                      mkTaskPriorityHelper,
                                                      taskPriority)
@@ -139,13 +139,14 @@ type FileSizeMap = Map VirtualFilePath FileSize
 data IsNodeStalling a = NotStalling | StallingAt a
   deriving (Eq, Ord)
 
--- If all nodes are stalling at the same task (the first task in the taskQueue), then we cannot progress.
+-- If all nodes are stalling at the same task (the first task in the taskQueue), then we cannot
+-- progress. Returns that task.
 -- NB: if some node reports `StallingAt somePreviousTask`, then it is not global stalling yet.
--- allNodesStalling returns False in this case.
-allNodesStalling :: Ord a => [IsNodeStalling a] -> Bool
-allNodesStalling statuses = case nubOrd statuses of
-  [StallingAt _] -> True
-  _              -> False
+-- allNodesStallingAt returns Nothing in this case.
+allNodesStallingAt :: Ord a => [IsNodeStalling a] -> Maybe a
+allNodesStallingAt statuses = case nubOrd statuses of
+  [StallingAt t] -> Just t
+  _              -> Nothing
 
 -- | Handle tasks for a single node. When the NodeStatus in
 -- 'nodeStatusVar' changes, dequeue as many tasks as will fit given
@@ -501,8 +502,12 @@ monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finished
   start <- liftIO getCurrentTime
 
   monitorStallingHandle <- lift $ Async.asyncLinked $ Async.task $ do
-    waitForGlobalStalling
-    _ <- Log.throwError "All nodes are stalling: no tasks are running and the next task cannot be taken from the queue."
+    task <- waitForGlobalStalling
+    _ <- Log.throwError $
+      "All nodes are stalling: no tasks are running and the next task cannot be taken \
+      \from the queue (tag, outputs, minThreads, node-local files): " <>
+      show ( taskTag task, taskOutputPaths task, taskMinThreads InProgressRun task
+           , taskFilesToCleanup config task )
     return ()
   lift $ throwOnAsyncFailed monitorStallingHandle
 
@@ -549,12 +554,11 @@ monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finished
           go lastReportTime' depCounts' cleanupDepCounts' progressMap'
 
     -- Wait until all nodes are stalling.
-    waitForGlobalStalling :: Process ()
     waitForGlobalStalling = do
       let isStallingVars = map snd $ Map.elems nodeStatusMap
       liftIO $ atomically $ do
-        globalStalling <- allNodesStalling <$> mapM readTVar isStallingVars
-        check globalStalling
+        stalledAt <- allNodesStallingAt <$> mapM readTVar isStallingVars
+        maybe retry pure stalledAt
 
 type TaskRecords a = [TaskRecord a]
 
@@ -624,15 +628,13 @@ runTaskMap config deadline taskMap = do
   either Log.throw pure $ validateNodeLocalInputs config taskMap
   nodes <- getJobNodes config
   reportBeforeRun config nodes taskMap
+  let getTaskPriority = taskPriority $ mkTaskPriorityHelper nodes taskGraph
+  -- TODO: check disk space when computing initialAllocs
+  -- TODO: seems that it is non-deterministic and often returns empty allocations, how???
+  (initialAllocs, moreIndependentTasks) <-
+    either Log.throw pure $ distributeInitialTasks config nodes taskGraph getTaskPriority
   withFileService config nodes $ \fileService -> withWorkerPool nodes $ \workerPool -> do
       let
-        getTaskPriority = taskPriority $ mkTaskPriorityHelper nodes taskGraph
-        -- TODO: check disk space when computing initialAllocs
-        -- TODO: seems that it is non-deterministic and often returns empty allocations, how???
-        (initialAllocs, moreIndependentTasks) =
-          --distributeTasksToNodes nodes (TaskGraph.independentKeys taskGraph)
-          distributeTasksToNodesWithScores 0.75 config nodes (TaskGraph.independentKeys taskGraph) getTaskPriority
-
         toFileInfos t = Set.toList $ Set.union (taskInputs t) (taskOutputs t)
         toFileSizeMap t = Map.fromList
           [ (fileInfo.path, schedulingEstimate fileInfo.fileSize)

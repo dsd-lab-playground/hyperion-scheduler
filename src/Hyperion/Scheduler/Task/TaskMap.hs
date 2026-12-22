@@ -36,8 +36,9 @@ import Hyperion.Scheduler.Task.IsTask        (IsTask (..),
                                               taskOutputPaths, taskStatKey)
 import Hyperion.Scheduler.Task.TaskLink      (HasTaskChain (..), toTaskEdges)
 import Hyperion.Scheduler.Task.WrappedTask   (WrappedTask)
-import Hyperion.Scheduler.Types              (Estimate (..), isFromStats,
-                                              modelEstimate, schedulingEstimate)
+import Hyperion.Scheduler.Types              (Estimate (..), Node (..),
+                                              isFromStats, modelEstimate,
+                                              schedulingEstimate)
 
 type TaskMap a = Map a (Set a)
 
@@ -77,6 +78,19 @@ validateNodeLocalInputs config taskMap =
     orphans = Set.filter orphan $
       Set.unions $ map taskInputPaths $ Map.keys taskMap
     orphan p = isNodeLocal config p && Set.notMember p produced
+
+-- | Check that every task that will start from the queue fits some node's CPUs.
+-- The job's nodes are fixed, so the run would stall at a task that does not.
+validateQueuedMinThreads :: (IsTask a, MonadThrow m) => [Node] -> [a] -> m ()
+validateQueuedMinThreads nodes queuedTasks = case filter ((> maxCpus) . threads) queuedTasks of
+  []              -> pure ()
+  tooBig@(t : _) -> throwM $ InvalidTaskMap $
+    "Tasks need more threads than any node has CPUs (number of such tasks, CPUs; \
+    \tag, outputs and minThreads of the first): "
+    <> showOs (length tooBig, maxCpus, taskTag t, taskOutputPaths t, threads t)
+  where
+    maxCpus = maximum $ 0 : map (.cpus) nodes
+    threads = taskMinThreads InProgressRun
 
 newtype InvalidTaskMap = InvalidTaskMap OsString
   deriving (Show)
