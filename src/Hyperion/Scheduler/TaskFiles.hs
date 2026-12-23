@@ -25,7 +25,7 @@ import Hyperion.OsPath                (OsPath)
 import Hyperion.Scheduler.Config      (Config)
 import Hyperion.Scheduler.FilePath    (isLocalPath)
 import Hyperion.Scheduler.Types       (FileSize)
-import System.IO.Error                (isDoesNotExistError)
+import System.IO.Error                (ioeSetFileName, isDoesNotExistError)
 import System.OsString.Internal.Types (OsString (..))
 import System.Posix.Files.PosixString qualified as Posix
 
@@ -38,18 +38,26 @@ class Monad m => MonadTaskFiles m where
 doesTaskFileExist :: MonadTaskFiles m => OsPath -> m Bool
 doesTaskFileExist = fmap isJust . taskFileSize
 
--- | 'taskFileSize' with one stat call, following symlinks.
+-- | 'taskFileSize' with one statx call, following symlinks.
+--
+-- With 'Posix.DontSync' a shared file system need not ask the servers that hold
+-- the file's data. For files that a node has not looked at before, Lustre then
+-- takes 1 to 2 ms where stat takes 40 to 70 ms. Whether the file exists is
+-- exact. The size can be slightly out of date, so use it only for estimates.
 statTaskFile :: OsPath -> IO (Maybe FileSize)
 statTaskFile path =
-  try @IOException (Posix.getFileStatus (getOsString path)) >>= \case
+  try @IOException lookUp >>= \case
     Left e
       | isDoesNotExistError e -> pure Nothing
-      | otherwise             -> throwIO e
+      | otherwise             -> throwIO $ ioeSetFileName e (show path)
     Right status
-      | Posix.isRegularFile status ->
-          pure $ Just $ fromIntegral $ Posix.fileSize status
+      | Posix.isRegularFileX status ->
+          pure $ Just $ fromIntegral $ Posix.fileSizeX status
       | otherwise ->
           ioError $ userError $ "Task file is not a regular file: " <> show path
+  where
+    lookUp = Posix.getExtendedFileStatus Nothing (getOsString path)
+      Posix.DontSync (Posix.StatxType <> Posix.StatxSize)
 
 -- | Task files as the scheduler sees them while building a task map: each path
 -- is stat'ed once, and node-local paths are absent. Such a file from before
