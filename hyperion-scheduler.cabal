@@ -143,6 +143,7 @@ test-suite hyperion-scheduler-unit-test
   other-modules:
       Hyperion.Scheduler.Test.ComputeValueTest
       Hyperion.Scheduler.Test.Counted
+      Hyperion.Scheduler.Test.DeleteFilesTest
       Hyperion.Scheduler.Test.EstimateTest
       Hyperion.Scheduler.Test.FileUsagesTest
       Hyperion.Scheduler.Test.InputSummaryTest

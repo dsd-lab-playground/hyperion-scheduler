@@ -15,7 +15,7 @@
 -- withFileService config nodes go where
 --   go fileService = do
 --     fetchResponse <- fetchFilesToNode fileService sourceFiles destNode
---     deleteResponses <- deleteFileFromAllNodes fileService fileToDelete destNode
+--     deleteResponses <- deleteFilesFromAllNodes fileService filesToDelete
 
 module Hyperion.Scheduler.FileService
   (FileService
@@ -23,7 +23,6 @@ module Hyperion.Scheduler.FileService
   , withFileService
   , fetchFilesToNode
   , deleteGlobalFiles
-  , deleteFilesFromNode
   , deleteFilesFromAllNodes
   , reserveFilesOnNode
   , registerFilesOnNode
@@ -102,10 +101,6 @@ getFileManager service node = case Map.lookup node managers of
 fetchFilesToNode :: FileService -> Set ClusterFilePath -> WorkerAddr -> [ReusableWorker] -> Process Response
 fetchFilesToNode service sourceFiles destNode workers = fetchFiles (getFileManager service destNode) sourceFiles workers
 
-getNodes :: FileService -> [WorkerAddr]
-getNodes service = Map.keys managers where
-  (NodeLocalFileManagers managers) = service.managers
-
 deleteGlobalFile :: FileService -> VirtualFilePath -> Process Response
 deleteGlobalFile service file@(VirtualFilePath p) =
   if isNodeLocal service.config file then do
@@ -128,24 +123,16 @@ deleteGlobalFiles :: FileService -> [VirtualFilePath] -> Process [Response]
 deleteGlobalFiles  = mapM . deleteGlobalFile
 
 
-deleteFilesFromNode :: FileService-> WorkerAddr -> [VirtualFilePath]  -> Process Response
-deleteFilesFromNode service node files = deleteFiles (getFileManager service node) files
-
--- TODO rename
-doOnAllNodes :: FileService -> (WorkerAddr -> Process a) -> Process (Map WorkerAddr a)
-doOnAllNodes service go =
-  Map.fromList <$> mapM go' (getNodes service)
-  where
-    go' addr = (addr, ) <$> go addr
-
--- TODO: This will send requests to all nodes, but ideally should only send to the nodes that have at least one file
+-- | Delete all copies of the node-local files. All nodes are asked at the same
+-- time, and each deletes those that it has.
 deleteFilesFromAllNodes :: FileService -> [VirtualFilePath] -> Process (Map WorkerAddr Response)
-deleteFilesFromAllNodes service files = doOnAllNodes service $ \node -> do
+deleteFilesFromAllNodes service files = do
   unless (null globalFiles) $
     Log.err $ "FileService: deleteFilesFromAllNodes: expected node-local file, but got global: " <> show globalFiles
-  deleteFilesFromNode service node localFiles
+  mapConcurrently (`deleteFiles` localFiles) managers
   where
     (localFiles, globalFiles) = partition (isNodeLocal service.config) files
+    NodeLocalFileManagers managers = service.managers
 
 -- | Reserve space on the node for a task's files, and count its input files as
 -- used (see 'reserveFiles').

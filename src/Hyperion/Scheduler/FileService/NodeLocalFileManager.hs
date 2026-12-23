@@ -65,6 +65,7 @@ import Control.Distributed.Process.ManagedProcess  (StatelessHandler,
                                                     shutdownHandler,
                                                     statelessInit,
                                                     statelessProcess)
+import Control.Exception                           (IOException)
 import Control.Monad                               (filterM, forM, forever,
                                                     guard, when)
 import Control.Monad.Catch                         (SomeException, bracket,
@@ -169,8 +170,13 @@ fetchFiles manager files workers = do
   else
     sendRequestAndGetResponse manager $ Fetch filteredFiles workers
 
+-- | Delete those of the files that the node has.
 deleteFiles :: NodeLocalFileManager -> [VirtualFilePath] -> Process Response
-deleteFiles manager files = sendRequestAndGetResponse manager $ Delete files
+deleteFiles manager files =
+  if null files then
+    return FileDeleted
+  else
+    sendRequestAndGetResponse manager $ Delete files
 
 -- | Reserve space for a task's files, to be fetched or created, and count those
 -- in the given set, its inputs, as used by one more task: until the count is back
@@ -439,8 +445,6 @@ data FileState
   | FileFetchError
   -- File is being fetched.
   | FileFetching
-  -- File is being removed.
-  | FileRemoving
   deriving (Eq, Ord, Show)
 
 newtype ActiveUsages = ActiveUsages Int
@@ -553,13 +557,7 @@ instance Static (Binary (DownloadFileResult)) where
 
 -- Used internally, will be converted to Response =  FileDeleted | FileDoesNotExist | FileDeleteError
 data RemoveFileResult = RemoveSuccess | RemoveDoesNotExist | RemoveError
-  deriving (Generic, Binary, Show, Eq)
-
-instance Static (Binary (SendPort RemoveFileResult)) where
-  closureDict = static Dict
-
-instance Static (Binary (RemoveFileResult)) where
-  closureDict = static Dict
+  deriving (Show, Eq)
 
 -- Helper functions for local file manipulation.
 -- NB: You should filter files (e.g. remove all GlobalFilePath's) before calling these functions.
@@ -668,9 +666,6 @@ tryDownloadFile state timeStamp workerPool clusterFilePath = bracket acquire rel
             _                         -> return otherState'
         -- Process the other task's result
         action otherState
-      Just (FileRemoving, _, _) -> do
-        Log.err $ "Trying to fetch file that is being removed: " <> show clusterFilePath
-        return DownloadError
       -- This is a new file, need to actually fetch it
       Just (FileReserved, _, _) -> doFetch
       Nothing                   -> doFetch
@@ -704,73 +699,32 @@ tryDownloadFile state timeStamp workerPool clusterFilePath = bracket acquire rel
       modifyTVar' state.statsVar (<> zeroStats { maxTotalSize = getTotalSize fileStates })
     return res
 
+-- | Remove a file that the node has: one that a task has reserved here. For any
+-- other the disk is not asked, since requests to delete go to all nodes.
+--
+-- There can be thousands of files in a request, so there is no process and no log
+-- line for each: every one of them would wait for a turn of the node's threads.
 tryRemoveFile :: NodeLocalFileManagerConfig -> TVar FileStates -> VirtualFilePath -> Process RemoveFileResult
-tryRemoveFile config fileStatesVar file = bracket acquire release action where
-  -- RAII-style wrapping to make sure that the file does not hang in FileRemoving state forever.
-  -- For a new file, we set FileState = FileRemoving in the beginning remove it from the fileStateMap in the end (action or release).
-  -- If a file has been acquired by another task, we use the result of that task.
-
-  -- Return previous file state.
-  -- If this is a new file, set state to FileRemoving and return Nothing.
-  -- NB: no other function should set state=FileRemoving, otherwise our RAII won't work!
-  acquire :: Process (Maybe FileInfo)
-  acquire = liftIO $ atomically $ do
-    fileStates <- readTVar fileStatesVar
-    case lookupFileState file fileStates of
-      Just previousFileState -> return $ Just previousFileState
-      Nothing -> do
-        modifyTVar' fileStatesVar $ insertFileState file (FileRemoving, 0, 0)
-        return Nothing
-
-  -- TODO: shall we always delete the file from map? Or shall we remember delete errors?
-  release :: Maybe FileInfo -> Process ()
-  release _ = liftIO $ atomically $ modifyTVar' fileStatesVar $ deleteFileState file
-
-  action :: Maybe FileInfo -> Process RemoveFileResult
-  action previousFileState = do
-    res <- case previousFileState of
-      Just (FileFetching, _, _) -> do
-        Log.err $ "Trying to delete file that is being fetched: " <> show file
+tryRemoveFile config fileStatesVar file = do
+  fileStates <- liftIO $ readTVarIO fileStatesVar
+  case lookupFileState file fileStates of
+    Nothing -> return RemoveDoesNotExist
+    Just (FileFetching, _, _) -> do
+      Log.err $ "Trying to delete file that is being fetched: " <> show file
+      return RemoveError
+    Just (FileReserved, _, _) -> do
+      Log.err $ "Trying to delete file that is being reserved: " <> show file
+      return RemoveError
+    Just (_, _, usageCount) | usageCount > 0 -> do
+      Log.err $ "Trying to delete file that is being used: " <> show (usageCount, file)
+      return RemoveError
+    Just _ -> do
+      res <- removeFile config file `catch` \(e :: IOException) -> do
+        Log.err $ "Failed to delete file: " <> show (file, e)
         return RemoveError
-      Just (FileReserved, _, _) -> do
-        Log.err $ "Trying to delete file that is being reserved: " <> show file
-        return RemoveError
-      -- Wait until other task finishes removing
-      Just (FileRemoving, _, _) -> do
-        Log.info "Waiting for other task to finish removing" file
-        otherState <- liftIO $ atomically $ do
-          fileStates <- readTVar fileStatesVar
-          let otherState' = lookupFileState file fileStates
-          -- Wait
-          case otherState' of
-            Just (FileRemoving, _, _) -> retry
-            _                         -> return otherState'
-        -- TODO: just return RemoveDoesNotExist, assuming that other task removed the file successfully?
-        -- Or store all removed files in fileStatesVar too?
-        action otherState
-      Just (_, _, usageCount) ->
-        if usageCount > 0 then do
-          Log.err $ "Trying to delete file that is being used: " <> show (usageCount, file)
-          return RemoveError
-        else
-          doRemove
-      Nothing  -> do
-        res <- doRemove
-        when (res /= RemoveDoesNotExist) $
-          Log.warn "Tried to delete unknown file" (res, file)
-        return res
-    return res
-
-  doRemove :: Process RemoveFileResult
-  doRemove = do
-    let description = "Delete " <> show file
-    maybeRes <- runWithRetryTimeout config.retryPolicy description $ removeFile config file
-    let res = fromMaybe RemoveError maybeRes
-    case res of
-      RemoveError -> pure ()
-      _ -> liftIO $ atomically $ modifyTVar' fileStatesVar $ deleteFileState file
-    return res
-
+      -- TODO: shall we always delete the file from map? Or shall we remember delete errors?
+      liftIO $ atomically $ modifyTVar' fileStatesVar $ deleteFileState file
+      return res
 
 -- stats -> stats <> stats'
 addToStatsVar :: MonadIO m => TVar Stats -> Stats -> m ()
@@ -779,7 +733,6 @@ addToStatsVar sVar s' = liftIO $ atomically $ modifyTVar' sVar (<> s')
 deleteFileAndUpdateStats :: NodeLocalFileManagerConfig -> State -> VirtualFilePath -> Process Response
 deleteFileAndUpdateStats config state file = do
   (time, res) <- measureRealTime $ tryRemoveFile config state.fileStatesVar file
-  Log.text $ "Deleted: " <> Log.showText (res, time, file)
   addToStatsVar state.statsVar $ zeroStats { parallelTime = time, maxDeleteFileTime = time }
   case res of
     RemoveSuccess -> do
