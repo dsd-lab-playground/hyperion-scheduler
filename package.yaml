@@ -53,7 +53,7 @@ library:
   - strict-concurrency
   - text
   - time
-  - unix
+  - unix >= 2.8.3
   - vector
 
 executables:

@@ -28,6 +28,8 @@ runTest = do
   createDirectory dir
   writeFile (dir </> "file") (replicate 5000 'x')
   fileSize <- statTaskFile (fromString (dir </> "file"))
+  writeFile (dir </> "empty") ""
+  emptySize <- statTaskFile (fromString (dir </> "empty"))
   missing <- statTaskFile (fromString (dir </> "missing"))
   directory <- try @IOException $ statTaskFile (fromString dir)
   let
@@ -43,6 +45,7 @@ runTest = do
     pure (first, second, absent)
   removeDirectoryRecursive dir
   expect "a regular file has its size" $ fileSize == Just 5000
+  expect "an empty file has size 0" $ emptySize == Just 0
   expect "a missing path has no size" $ missing == Nothing
   expect "a directory is an error" $ isLeft directory
   expect "a path is stat'ed once, a path known to be absent never" $
