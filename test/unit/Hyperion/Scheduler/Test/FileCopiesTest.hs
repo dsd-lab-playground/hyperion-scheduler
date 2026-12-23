@@ -7,8 +7,8 @@
 -- directory.
 --
 -- A file under @/proc@ says that it has 0 bytes, but has more when it is read. So
--- a copy of it always fails, as one does whose connection is lost: the receiver
--- does not get as many bytes as it was promised.
+-- a copy of it always fails: the receiver does not get as many bytes as it was
+-- promised.
 module Hyperion.Scheduler.Test.FileCopiesTest (runTest) where
 
 import Control.Concurrent                          (newEmptyMVar, putMVar,
@@ -43,6 +43,7 @@ import Hyperion.Scheduler.FileService.FileSender   (FileSender,
                                                     FileSenders (..), download,
                                                     withFileSenders)
 import Hyperion.Scheduler.FileService.FileStream   (FileOffer (..),
+                                                    FileStreamFailed,
                                                     getListenAddress,
                                                     receiveOfferedFile,
                                                     sendToOneReceiver)
@@ -64,7 +65,8 @@ import System.Directory                            (createDirectoryIfMissing,
                                                     listDirectory,
                                                     removePathForcibly)
 import System.FilePath                             ((</>))
-import System.IO                                   (IOMode (..), hClose,
+import System.IO                                   (Handle,
+                                                    IOMode (..), hClose,
                                                     openBinaryFile)
 import System.Posix.Files                          (fileMode, getFileStatus,
                                                     intersectFileModes,
@@ -203,8 +205,27 @@ testStrayConnection dir = do
       pure (B.length strayBytes, received)
   expect "the first to connect is sent the file" $ strayBytes == 100
   expect "a receiver that comes second fails, and does not wait" $ isLeft received
-  where
-    withFileInProcess path mode use = bracket (liftIO $ openBinaryFile path mode) (liftIO . hClose) use
+
+-- | The connection ends before the whole file has arrived, as it does when the
+-- sender is killed.
+testShortFile :: FilePath -> IO ()
+testShortFile dir = do
+  makeEmptyDirectory dir
+  B.writeFile (dir </> "file") $ B.pack [1 .. 100]
+  received <- runOnTwoNodes $ lift $ do
+    listenAddress <- getListenAddress
+    offerVar <- liftIO newEmptyMVar
+    void $ spawnLocal $ withFileInProcess (dir </> "file") ReadMode $ \file ->
+      void $ sendToOneReceiver listenAddress file $ liftIO . putMVar offerVar
+    offer <- liftIO $ takeMVar offerVar
+    try @_ @FileStreamFailed $ withFileInProcess (dir </> "copy") WriteMode $
+      receiveOfferedFile offer { fileSize = offer.fileSize + 1 }
+  expect "a file that arrives without its end is an error" $ case received of
+    Left failure -> "Received 100 bytes instead of 101 bytes" `isInfixOf` show failure
+    Right ()     -> False
+
+withFileInProcess :: FilePath -> IOMode -> (Handle -> Process a) -> Process a
+withFileInProcess path mode = bracket (liftIO $ openBinaryFile path mode) (liftIO . hClose)
 
 -- | The same through the file managers of the nodes. The nodes share one
 -- directory, so a copy takes the place of its source.
@@ -242,6 +263,7 @@ runTest = do
   testContents $ dir </> "contents"
   testRetries $ dir </> "retries"
   testStrayConnection $ dir </> "stray"
+  testShortFile $ dir </> "short"
   testFileService $ dir </> "service"
   removePathForcibly dir
   putStrLn "All file copy tests passed."

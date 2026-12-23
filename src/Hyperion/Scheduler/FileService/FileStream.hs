@@ -53,6 +53,7 @@ newtype FileStreamFailed = MkFileStreamFailed String
   deriving stock (Show)
   deriving anyclass (Exception)
 
+-- | The address at which this node offers files.
 newtype ListenAddress = MkListenAddress HostAddress
 
 -- | The address at which the other nodes already reach this one.
@@ -86,10 +87,11 @@ sendToOneReceiver (MkListenAddress hostAddress) file sendOffer = withSocket $ \l
   liftIO $ bracket (acceptOne listener) close sendContents
   pure size
   where
-    -- A receiver connects as soon as it has the offer, unless it is gone.
-    acceptOne listener = timeout (60 * 1000000) (accept listener) >>= \case
+    -- A receiver connects as soon as it has the offer, unless it is gone. One that
+    -- comes too late fails, and can ask again.
+    acceptOne listener = timeout (10 * 1000000) (accept listener) >>= \case
       Just (connection, _) -> pure connection
-      Nothing -> throwM $ MkFileStreamFailed "The receiver did not connect within a minute"
+      Nothing -> throwM $ MkFileStreamFailed "The receiver did not connect within 10 seconds"
     sendContents connection = do
       chunk <- B.hGetSome file chunkSize
       unless (B.null chunk) $ sendAll connection chunk >> sendContents connection
