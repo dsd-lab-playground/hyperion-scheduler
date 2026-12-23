@@ -51,9 +51,9 @@ import Control.Concurrent.STM                      (STM, TQueue, TVar,
                                                     writeTQueue, writeTVar)
 import Control.Distributed.Process                 (ProcessId, SendPort,
                                                     getSelfNode, getSelfPid,
-                                                    link, newChan, receiveChan,
-                                                    sendChan, spawnLocal,
-                                                    unlink)
+                                                    kill, link, newChan,
+                                                    receiveChan, sendChan,
+                                                    spawnLocal, unlink)
 import Control.Distributed.Process.Async           (AsyncResult (..),
                                                     asyncLinked, cancelWait,
                                                     task)
@@ -1224,14 +1224,19 @@ mainLoop config fileSenders startupPort = do
       acquire = liftIO $ atomically $ modifyTVar' countTVar succ
       release = liftIO $ atomically $ modifyTVar' countTVar pred
 
-    -- Process in separate thread.
+    -- Process in separate thread. If that fails, the whole service ends: whoever
+    -- waits for the response would wait for ever, but is told of a lost service.
     -- TODO: limit maxThreads.
     -- TODO set timeout to kill hanging requests?
     processRequestAsync activeRequestCountVar responsePort getResponse = spawnLocal $
-      withActiveCounter activeRequestCountVar $ do
-        response <- getResponse
-        Log.info "Sending Response" (responsePort, response)
-        sendChan responsePort response
+      respond `catch` \(e :: SomeException) -> do
+        Log.err $ "NodeLocalFileManager: a request failed: " <> show e
+        kill selfPid $ "a request failed: " <> show e
+      where
+        respond = withActiveCounter activeRequestCountVar $ do
+          response <- getResponse
+          Log.info "Sending Response" (responsePort, response)
+          sendChan responsePort response
 
 
     processRequest :: ReusableWorker -> StatelessHandler () Request
