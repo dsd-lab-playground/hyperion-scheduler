@@ -45,6 +45,8 @@ library:
   - min-max-pqueue
   - monoidal-containers
   - mtl
+  - network
+  - network-transport-tcp
   - os-string
   - pqueue
   - process
@@ -99,6 +101,7 @@ tests:
     - base
     - binary
     - bootstrap-build
+    - bytestring
     - containers
     - directory
     - distributed-process
@@ -110,8 +113,10 @@ tests:
     - hyperion-scheduler
     - hyperion-util
     - mtl
+    - network
     - stm
     - store
     - text
     - time
+    - unix
     ghc-options: -threaded

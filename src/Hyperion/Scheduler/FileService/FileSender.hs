@@ -55,7 +55,6 @@ import Control.Monad.Cont                          (ContT (..), evalContT)
 import Control.Monad.IO.Class                      (liftIO)
 import Control.Monad.Trans                         (lift)
 import Data.Binary                                 (Binary, Word64)
-import Data.ByteString                             qualified as B
 import Data.List                                   (intercalate)
 import Data.Map.Strict                             (Map)
 import Data.Map.Strict                             qualified as Map
@@ -71,12 +70,17 @@ import Hyperion                                    hiding (Service)
 import Hyperion.Log                                qualified as Log
 import Hyperion.OsPath                             (OsPath, splitFileName,
                                                     takeDirectory)
+import Hyperion.Scheduler.FileService.FileStream   (FileOffer (..),
+                                                    ListenAddress,
+                                                    getListenAddress,
+                                                    receiveOfferedFile,
+                                                    sendToOneReceiver)
 import Hyperion.Scheduler.FileService.RetryTimeout (RetryTimeoutPolicy (..),
                                                     runWithRetryTimeout)
 import Hyperion.Scheduler.RemoteUtil               (withRemoteService)
 import Hyperion.Scheduler.TPrioQueue               (TPrioQueue (..))
 import Hyperion.Scheduler.TPrioQueue               qualified as TPrioQueue
-import Hyperion.Scheduler.Types                    (Bytes, FileSize (..))
+import Hyperion.Scheduler.Types                    (FileSize (..))
 import Hyperion.Scheduler.Util                     (measureRealTime)
 import System.Directory.OsPath                     (createDirectoryIfMissing,
                                                     doesFileExist, removeFile,
@@ -116,7 +120,8 @@ data FileSender = FileSender WorkerAddr ProcessId
   deriving (Generic, Binary, Show)
 
 -- | Copy file from remote sourcePath (on FileSender node) to local destPath (on this node).
--- Returns number of bytes if successful, Nothing otherwise.
+-- Returns the number of bytes, or Nothing if there is no such file. Throws if the
+-- copy fails, and then leaves destPath as it was, so that the caller can try again.
 -- Overwrites existing file.
 -- NB: it does not check whether source == dest (same file path on the same disk).
 download :: TimeStamp -> FileSender -> OsPath -> OsPath -> Process (Maybe FileSize)
@@ -159,7 +164,7 @@ type TimeStamp = Word64
 data Request = Download TimeStamp OsPath (SendPort Response)
   deriving (Generic, Binary, Show)
 
-data Response = FileDoesNotExist | Chunk B.ByteString | EndOfFile | FileSenderError String
+data Response = FileDoesNotExist | Offered FileOffer | FileSenderError String
   deriving (Generic, Binary, Show)
 
 
@@ -186,6 +191,7 @@ fileSenderMainLoop config startupPort = do
   Log.info "Start FileSender" selfPid
   sendChan startupPort selfPid
 
+  listenAddress <- getListenAddress
   statsVar <- liftIO $ newTVarIO zeroStats
   -- Number of requests currently processing
   processRequestCountVar <- liftIO $ newTVarIO @Int 0
@@ -195,7 +201,7 @@ fileSenderMainLoop config startupPort = do
   requestQueue <- TPrioQueue.new $ \(Download timeStamp _ _ ) -> Down timeStamp
   -- processQueueLoop will be killed automatically on exit, thanks to asyncLinked
   _ <- asyncLinked $ task $
-    processQueueLoop config requestQueue processRequestCountVar statsVar
+    processQueueLoop config listenAddress requestQueue processRequestCountVar statsVar
 
   let
     waitForAnyRequestStart = liftIO $ atomically $ do
@@ -252,11 +258,12 @@ fileSenderMainLoop config startupPort = do
 
 processQueueLoop
   :: FileSenderConfig
+  -> ListenAddress
   -> TPrioQueue (Down TimeStamp) Request
   -> TVar Int
   -> TVar Stats
   -> Process ()
-processQueueLoop config queue processRequestCountVar statsVar = do
+processQueueLoop config listenAddress queue processRequestCountVar statsVar = do
   let
     sentBytesToStats :: Maybe FileSize -> Stats
     sentBytesToStats maybeBytes = case maybeBytes of
@@ -267,7 +274,7 @@ processQueueLoop config queue processRequestCountVar statsVar = do
       Nothing -> zeroStats { numErrors = 1 }
 
     doDownloadWithStats filePath responsePort = do
-      (time, sendResult) <- measureRealTime $ sendFileWithTimeout config.timeout responsePort filePath
+      (time, sendResult) <- measureRealTime $ sendFileWithTimeout config.timeout listenAddress responsePort filePath
       -- update stats
       let sendStats = sentBytesToStats sendResult <> zeroStats {parallelTime = time}
       addToStatsVar statsVar sendStats
@@ -372,29 +379,15 @@ removeIfExists path =
       throwM e
 
 sendFile
-  :: SendPort Response
+  :: ListenAddress
+  -> SendPort Response
   -> OsPath
   -> Process (Maybe FileSize)
-sendFile sendPort path = do
-  let
-    sendChunks :: Bytes -> Handle -> Process FileSize
-    sendChunks numBytes handle = do
-      -- 1MB chunks.
-      -- NB: larger chunks reduce messaging overhead but require more RAM.
-      -- According to our tests on Expanse, the overhead is significant (up to 100%) for 4KB chunks,
-      -- but is negligible for 40KB or higher.
-      chunk <- liftIO $ B.hGetSome handle $ 1024*1024
-      if B.null chunk then do
-        sendChan sendPort EndOfFile
-        return $ FileSize numBytes
-      else do
-        sendChan sendPort (Chunk chunk)
-        let numBytes' = numBytes + B.length chunk
-        sendChunks numBytes' handle
-
+sendFile listenAddress sendPort path = do
   exists <- liftIO $ doesFileExist path
   if exists then do
-    (time, numBytes) <- measureRealTime $ withFile path ReadMode (sendChunks 0)
+    (time, numBytes) <- measureRealTime $ withFile path ReadMode $ \file ->
+      sendToOneReceiver listenAddress file $ sendChan sendPort . Offered
     -- Log.info doesn't look good (extra spacing etc.)
     Log.text $ "FileSender: Sent (bytes, time, path): " <> Log.showText (numBytes, time, path)
     return $ Just numBytes
@@ -405,20 +398,21 @@ sendFile sendPort path = do
 
 sendFileWithTimeout
   :: Maybe NominalDiffTime
+  -> ListenAddress
   -> SendPort Response
   -> OsPath
   -> Process (Maybe FileSize)
-sendFileWithTimeout mTimeout sendPort path = do
+sendFileWithTimeout mTimeout listenAddress sendPort path = do
   let
-    -- NB: we cannot retry sending, because it will send the same chunks twice!
-    -- Retrying can be performed on client side only (sending new Download request etc.).
+    -- NB: we cannot retry sending: the receiver takes one offer for each request.
+    -- It is the receiver that tries again, with a new request.
     policy = MkRetryTimeoutPolicy {maxRetryCount = 0, initialTimeout = mTimeout}
     beforeRetry _ _ = Log.throwError "No retries allowed!"
 
     runWithTimeout :: (Binary a, Typeable a) => Process a -> Process (AsyncResult a)
     runWithTimeout = runWithRetryTimeout policy beforeRetry
 
-  asyncResult <- runWithTimeout $ sendFile sendPort path
+  asyncResult <- runWithTimeout $ sendFile listenAddress sendPort path
   case asyncResult of
     AsyncDone (res :: Maybe FileSize) -> return res
     _ -> do
@@ -427,42 +421,20 @@ sendFileWithTimeout mTimeout sendPort path = do
       _ <- runWithTimeout $ sendChan sendPort $ FileSenderError (show asyncResult)
       return Nothing
 
--- | Read chunks from port and write them to file
--- Return file size if success, Nothing otherwise
--- TODO: report number of bytes if fails
+-- | Write the file that the sender offers to path (see 'download').
 receiveFile
   :: ReceivePort Response
   -> OsPath
   -> Process (Maybe FileSize)
 receiveFile port path = do
-  let
-    --withFileWriteViaTemp version that reuses existing handle if file is already open.
-    withFileOrExistingHandle :: Maybe Handle -> (Handle -> Process a) -> Process a
-    withFileOrExistingHandle Nothing f = do
+  response <- receiveChan port
+  case response of
+    Offered offer -> do
       exists <- liftIO $ doesFileExist path
       when exists $ Log.warn "Destination path exists and will be overwritten: " path
-      withFileWriteViaTemp path f
-    withFileOrExistingHandle (Just handle) f = f handle
-
-    getChunks :: Maybe Handle -> Maybe Bytes -> Process (Maybe FileSize)
-    getChunks maybeHandle maybeSize = do
-      -- -- Extra logging for debug purposes:
-      -- case maybeHandle of
-      --   Just _ -> return ()
-      --   Nothing -> Log.info "FileSenders: getChunks: wait for the first chunk" path
-      response <- receiveChan port
-      case response of
-        Chunk bytes -> withFileOrExistingHandle maybeHandle $ \handle -> do
-          liftIO $ B.hPut handle bytes
-          let
-            oldSize = maybe 0 id maybeSize
-            size = oldSize + B.length bytes
-          getChunks (Just handle) (Just size)
-        EndOfFile -> withFileOrExistingHandle maybeHandle $ \_ -> do
-          let size = maybe 0 id maybeSize
-          return $ Just $ FileSize size
-        _ -> do
-          Log.err $ "receiveFile: " <> show (response, path)
-          return Nothing
-
-  getChunks Nothing Nothing
+      withFileWriteViaTemp path $ receiveOfferedFile offer
+      return $ Just offer.fileSize
+    FileDoesNotExist -> do
+      Log.err $ "receiveFile: the sender has no such file: " <> show path
+      return Nothing
+    FileSenderError err -> Log.throwError $ "receiveFile: " <> show path <> ": " <> err
