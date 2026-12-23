@@ -54,6 +54,7 @@ import Control.Monad                 (forM, forM_, forever, join, replicateM_,
                                       void, when)
 import Control.Monad.Catch           (bracket, onException, throwM, try)
 import Control.Monad.Extra           (unlessM, whenM)
+import Data.Aeson                    ((.=))
 import Data.Binary                   (Binary)
 import Data.ByteString.Lazy          (ByteString)
 import Data.IORef                    (IORef, modifyIORef', newIORef, readIORef,
@@ -156,10 +157,11 @@ supervisorMain logPaths startupPort = do
   when (selfNode /= masterNode) $ liftIO $ setCapabilities 2
   exe <- liftIO myExecutable
   staticConfig <- getWorkerStaticConfig
+  logThreshold <- Log.getThreshold
   let
     -- Started like the workers that hyperion launches.
     workerCommand logPath service =
-      staticConfig.workerCommand $ hyperionWorkerCommand exe service logPath
+      staticConfig.workerCommand $ hyperionWorkerCommand logThreshold exe service logPath
   startTime <- liftIO getMonotonicTime
   st <- liftIO $ SupervisorState
     <$> newTVarIO Map.empty <*> newTVarIO Set.empty <*> newTVarIO (0, 0, 0)
@@ -189,10 +191,15 @@ supervisorMain logPaths startupPort = do
           wall <- subtract startTime <$> getMonotonicTime
           cpu <- (/ 1e12) . fromIntegral <$> getCPUTime
           caps <- getNumCapabilities
-          waits <- readTVarIO st.readyWaits
-          Log.info "NodeSupervisor (wall s, CPU s, capabilities, \
-            \ready waits (n, total s, max s))"
-            (wall, cpu :: Double, caps, waits)
+          (waits, waitSeconds, maxWaitSeconds) <- readTVarIO st.readyWaits
+          Log.event "NodeSupervisor: Statistics"
+            [ "wallSeconds"         .= wall
+            , "cpuSeconds"          .= (cpu :: Double)
+            , "capabilities"        .= caps
+            , "readyWaits"          .= waits
+            , "readyWaitSeconds"    .= waitSeconds
+            , "maxReadyWaitSeconds" .= maxWaitSeconds
+            ]
         forM_ slots unlink
         stopAll slots
   loop
@@ -402,4 +409,5 @@ slotLauncher workerCommand starting = WorkerLauncher
   , onRemoteError     = \e _ -> throwM e
   , storeCancelAction = emptyStoreCancelAction
   , onServiceExit     = emptyOnServiceExit
+  , launchLogLevel    = Log.Debug
   }

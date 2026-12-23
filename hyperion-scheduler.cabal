@@ -129,7 +129,6 @@ executable hyperion-scheduler-test
     , base
     , binary
     , bootstrap-build
-    , concurrent-output
     , directory
     , hyperion
     , hyperion-scheduler

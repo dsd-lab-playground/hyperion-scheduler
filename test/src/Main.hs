@@ -44,7 +44,6 @@ import Options.Applicative                     (Parser, ParserInfo, auto,
                                                 helper, info, long, metavar,
                                                 option, optional, progDesc,
                                                 showDefault, str, value, (<**>))
-import System.Console.Concurrent               (withConcurrentOutput)
 import System.Directory.OsPath                 (createDirectoryIfMissing,
                                                 makeAbsolute)
 import System.Environment                      (getArgs, lookupEnv, setEnv,
@@ -124,11 +123,8 @@ masterOptsParser = do
 defaultLocalBaseDir :: OsPath
 defaultLocalBaseDir = "tmp/hyperion-scheduler-linear-transform-test"
 
--- | 'withConcurrentOutput' is needed because 'Log' writes through
--- "System.Console.Concurrent", which otherwise drops buffered output at exit.
--- 'hyperionMain' does the same for the cluster entry points.
 runLocal :: LocalOptions -> IO ()
-runLocal opts = withConcurrentOutput $ do
+runLocal opts = do
   baseDir <- makeAbsolute $ fromMaybe defaultLocalBaseDir opts.problem.baseDir
   cpus <- maybe getNumProcessors pure opts.cpus
   createDirectoryIfMissing True baseDir

@@ -104,11 +104,11 @@ fetchFilesToNode service sourceFiles destNode workers = fetchFiles (getFileManag
 deleteGlobalFile :: FileService -> VirtualFilePath -> Process Response
 deleteGlobalFile service file@(VirtualFilePath p) =
   if isNodeLocal service.config file then do
-    Log.err $ "FileService: deleteGlobalFile: expected global file, but got node-local: " <> show file
+    Log.valueAt Log.Error "FileService: deleteGlobalFile: expected global file, but got node-local" file
     return FileDeleteError
   else
     liftIO $ doDelete `catch` \(e :: SomeException) -> do
-      Log.err $ "FileService: deleteGlobalFile: " <> show (e, file)
+      Log.valueAt Log.Error "FileService: deleteGlobalFile" (e, file)
       return FileDeleteError
   where
     doDelete = do
@@ -128,10 +128,9 @@ deleteGlobalFiles  = mapM . deleteGlobalFile
 deleteFilesFromAllNodes :: FileService -> [VirtualFilePath] -> Process (Map WorkerAddr Response)
 deleteFilesFromAllNodes service files = do
   unless (null globalFiles) $
-    Log.err $ "FileService: deleteFilesFromAllNodes: expected node-local file, but got global: " <> show globalFiles
-  -- Not 'Log.info', which takes seconds to lay out thousands of names.
+    Log.valueAt Log.Error "FileService: deleteFilesFromAllNodes: expected node-local file, but got global" globalFiles
   unless (null localFiles) $
-    Log.text $ "Deleting files from all nodes: " <> Log.showText localFiles
+    Log.debug "Deleting files from all nodes" localFiles
   mapConcurrently (`deleteFiles` localFiles) managers
   where
     (localFiles, globalFiles) = partition (isNodeLocal service.config) files

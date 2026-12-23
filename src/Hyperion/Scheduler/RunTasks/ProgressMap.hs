@@ -5,16 +5,13 @@
 
 module Hyperion.Scheduler.RunTasks.ProgressMap where
 
-import Control.Monad.IO.Class         (MonadIO)
+import Data.Aeson                     (Series, object, (.=))
+import Data.Aeson.Key                 qualified as Key
 import Data.Map.Strict                (Map)
 import Data.Map.Strict                qualified as Map
-import Data.Maybe                     (catMaybes)
 import Data.Set                       (Set)
 import Data.Set                       qualified as Set
-import Data.Text                      qualified as Text
-import Hyperion.Log                   qualified as Log
 import Hyperion.Scheduler.Task.IsTask (IsTask (..), Tag)
-import Text.Printf                    qualified as Printf
 
 data Progress = MkProgress
   { completed :: Int
@@ -44,38 +41,9 @@ update task =
 isFinished :: ProgressMap -> Bool
 isFinished = all (\p -> p.completed == p.total)
 
-displayLog :: MonadIO m => ProgressMap -> m ()
-displayLog progressMap = do
-  let
-    tags = catMaybes $ Map.keys progressMap
-    maxLength = maximum (map Text.length tags)
-    reports = Text.intercalate "\n" $ do
-      (Just tag, prog) <- Map.toList progressMap
-      pure $ Text.concat
-        [ tag
-        , ": "
-        , Text.replicate (maxLength - Text.length tag) " "
-        , Log.showText (progressBar prog.completed prog.total)
-        ]
-  Log.text $ "Progress:\n" <> reports
-
----------- ProgressBar, from Hyperion.Util.MapMontored. TODO: Don't duplicate code.
-
-data ProgressBar = MkProgressBar Rational Rational
-
-progressBar :: Real a => a -> a -> ProgressBar
-progressBar x y = MkProgressBar (toRational x) (toRational y)
-
-instance Show ProgressBar where
-  show (MkProgressBar n total) =
-    "[" ++ addArrow (replicate nEquals '=') ++ replicate nSpaces ' ' ++ "]" ++
-    Printf.printf " %d/%d (%.1f%%)" (ceiling @_ @Int n) (ceiling @_ @Int total) percent
-    where
-      percent = 100 * fromRational @Double (n/total)
-      nEquals = ceiling $ toRational len * n/total
-      nSpaces = len - nEquals
-      len = 40
-      addArrow []     = []
-      addArrow str@(_:cs)
-        | n == total = str
-        | otherwise  = reverse $ '>':cs
+-- | The progress as fields of a log entry: for each tag, how many tasks are done
+-- and how many there are.
+fields :: ProgressMap -> [Series]
+fields progressMap =
+  [ Key.fromText tag .= object [ "done" .= progress.completed, "total" .= progress.total ]
+  | (Just tag, progress) <- Map.toList progressMap ]

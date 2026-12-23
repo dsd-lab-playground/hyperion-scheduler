@@ -5,11 +5,11 @@
 
 module Hyperion.Scheduler.RunTasks.NodeStatus where
 
+import Data.Aeson                            (ToJSON (..), object, (.=))
 import Data.IntMap.Strict                    (IntMap)
 import Data.IntMap.Strict                    qualified as IntMap
-import Data.List                             (intercalate)
-import Data.Text                             (Text)
-import Data.Text                             qualified as Text
+import Data.Map.Strict                       (Map)
+import Data.Map.Strict                       qualified as Map
 import Hyperion.Scheduler.Task.EstimatedTask (EstimatedTask, taskMemoryEstimate)
 import Hyperion.Scheduler.Types              (MemorySize, NumCPUs)
 
@@ -39,10 +39,13 @@ removeTask (task, taskCpus) status = status
   , cpuHistogram = decrHistogram taskCpus status.cpuHistogram
   }
 
-display :: [NodeStatus] -> Text
-display statuses =
-  Text.intercalate "\n" $
-  map (\n -> Text.pack $ displayHistogram n.cpuHistogram) statuses
+-- | As the log shows it. @tasksByCpus@ says how many tasks have each number of CPUs.
+instance ToJSON NodeStatus where
+  toJSON status = object
+    [ "cpusInUse"        .= status.cpusInUse
+    , "memoryInUseBytes" .= status.memoryInUse
+    , "tasksByCpus"      .= histogramToMap status.cpuHistogram
+    ]
 
 ---------- Histogram ----------
 
@@ -67,13 +70,6 @@ decrHistogram i (MkHistogram h) = MkHistogram $ IntMap.alter decr i h
     decr (Just 1) = Nothing
     decr (Just j) = Just (j-1)
 
-histogramToList :: Histogram -> [Int]
-histogramToList (MkHistogram h) = do
-  (k, n) <- IntMap.toList h
-  replicate n k
-
-displayHistogram :: Histogram -> String
-displayHistogram h =
-  case reverse (histogramToList h) of
-    [] -> "| 0"
-    ns -> "|" <> intercalate "|" [ replicate (n-1) '-' | n <- ns] <> "| " <> show (sum ns)
+-- | How many times each number is in the multi-set.
+histogramToMap :: Histogram -> Map Int Int
+histogramToMap (MkHistogram h) = Map.fromDistinctAscList (IntMap.toAscList h)

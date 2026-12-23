@@ -54,15 +54,12 @@ import Control.Monad.Catch                         (SomeException, bracket,
 import Control.Monad.Cont                          (ContT (..), evalContT)
 import Control.Monad.IO.Class                      (liftIO)
 import Control.Monad.Trans                         (lift)
+import Data.Aeson                                  (Series, (.=))
 import Data.Binary                                 (Binary, Word64)
-import Data.List                                   (intercalate)
 import Data.Map.Strict                             (Map)
 import Data.Map.Strict                             qualified as Map
 import Data.Ord                                    (Down (..))
-import Data.Text                                   (Text)
-import Data.Text                                   qualified as Text
-import Data.Time.Clock                             (NominalDiffTime,
-                                                    nominalDiffTimeToSeconds)
+import Data.Time.Clock                             (NominalDiffTime)
 import Data.Typeable                               (Typeable)
 import GHC.Generics                                (Generic)
 import GHC.IO.Handle                               (Handle)
@@ -232,13 +229,13 @@ fileSenderMainLoop config startupPort = do
   let
     printStats = do
       stats <- liftIO $ readTVarIO statsVar
-      Log.text $ "FileSender: Statistics: " <> statsToText stats
+      Log.event "FileSender: Statistics" (statsFields stats)
 
     -- processRequest :: Request -> Process ()
     -- type ActionHandler s a = s -> a -> Action s
     processRequest :: StatelessHandler () Request
     processRequest request s = do
-      Log.info "Received request" request
+      Log.debug "Received request" request
       liftIO $ atomically $ TPrioQueue.write requestQueue request
       continue_ s
 
@@ -327,25 +324,21 @@ zeroStats = MkStats 0 0 0 0 0
 instance Monoid Stats where
   mempty = zeroStats
 
-statsToText :: Stats -> Text
-statsToText stats = Text.pack $ intercalate endl ("Stats" : items) where
-  endl = "\n  "
-  showKeyVal :: Show a => String -> a -> String
-  showKeyVal key value = key <> ": " <> show value
-  showKeyGetVal :: Show a => String -> (Stats -> a) -> String
-  showKeyGetVal key getValue = showKeyVal key (getValue stats)
-  items =
-    [ showKeyGetVal "Files sent" filesSent
-    , showKeyGetVal "Bytes sent" bytesSent
-    , showKeyGetVal "Errors" numErrors
-    , showKeyGetVal "Real time" realTime
-    , showKeyGetVal "Parallel time" parallelTime
-    , showKeyVal "Upload speed per file, MB/s" $ getMBs stats.parallelTime
-    , showKeyVal "Total upload speed (average when not idle), MB/s" $ getMBs stats.realTime
-    ]
-  megabytes = (fromIntegral stats.bytesSent) / 1024 / 1024
-  getMBs 0 = 0
-  getMBs t = megabytes / (nominalDiffTimeToSeconds t)
+-- | The statistics as fields of a log entry. A speed is 0 if nothing was sent.
+statsFields :: Stats -> [Series]
+statsFields stats =
+  [ "filesSent"             .= stats.filesSent
+  , "bytesSent"             .= stats.bytesSent
+  , "errors"                .= stats.numErrors
+  , "busySeconds"           .= stats.realTime
+  , "requestSeconds"        .= stats.parallelTime
+  , "bytesPerSecondPerFile" .= bytesPer stats.parallelTime
+  , "bytesPerSecond"        .= bytesPer stats.realTime
+  ]
+  where
+    bytesPer :: NominalDiffTime -> Double
+    bytesPer 0    = 0
+    bytesPer time = fromIntegral stats.bytesSent / realToFrac time
 
 -- Sending and receiving implemetation
 
@@ -388,11 +381,10 @@ sendFile listenAddress sendPort path = do
   if exists then do
     (time, numBytes) <- measureRealTime $ withFile path ReadMode $ \file ->
       sendToOneReceiver listenAddress file $ sendChan sendPort . Offered
-    -- Log.info doesn't look good (extra spacing etc.)
-    Log.text $ "FileSender: Sent (bytes, time, path): " <> Log.showText (numBytes, time, path)
+    Log.debug "FileSender: Sent (bytes, time, path)" (numBytes, time, path)
     return $ Just numBytes
   else do
-    Log.err $ "FileSender: File does not exist: " <> show path
+    Log.valueAt Log.Error "FileSender: File does not exist" path
     sendChan sendPort FileDoesNotExist
     return Nothing
 
@@ -416,7 +408,7 @@ sendFileWithTimeout mTimeout listenAddress sendPort path = do
   case asyncResult of
     AsyncDone (res :: Maybe FileSize) -> return res
     _ -> do
-      Log.err $ "sendFileWithTimeout: " <> show (path, mTimeout, asyncResult)
+      Log.valueAt Log.Error "sendFileWithTimeout" (path, mTimeout, asyncResult)
       -- Use timeout once again to make sure than sendChan doesn't hang indefinitely
       _ <- runWithTimeout $ sendChan sendPort $ FileSenderError (show asyncResult)
       return Nothing
@@ -431,10 +423,10 @@ receiveFile port path = do
   case response of
     Offered offer -> do
       exists <- liftIO $ doesFileExist path
-      when exists $ Log.warn "Destination path exists and will be overwritten: " path
+      when exists $ Log.warn "Destination path exists and will be overwritten" path
       withFileWriteViaTemp path $ receiveOfferedFile offer
       return $ Just offer.fileSize
     FileDoesNotExist -> do
-      Log.err $ "receiveFile: the sender has no such file: " <> show path
+      Log.valueAt Log.Error "receiveFile: the sender has no such file" path
       return Nothing
     FileSenderError err -> Log.throwError $ "receiveFile: " <> show path <> ": " <> err

@@ -73,8 +73,9 @@ import Control.Monad.Catch                         (SomeException, bracket,
 import Control.Monad.Cont                          (ContT (..), evalContT)
 import Control.Monad.IO.Class                      (MonadIO, liftIO)
 import Control.Monad.Trans                         (lift)
+import Data.Aeson                                  (Series, (.=))
 import Data.Binary                                 (Binary)
-import Data.List                                   (intercalate, sortOn)
+import Data.List                                   (sortOn)
 import Data.List.NonEmpty                          (NonEmpty (..))
 import Data.List.NonEmpty                          qualified as NonEmpty
 import Data.Map.Strict                             (Map, (!))
@@ -83,12 +84,8 @@ import Data.Maybe                                  (fromMaybe)
 import Data.Ord                                    (Down (..))
 import Data.Set                                    (Set)
 import Data.Set                                    qualified as Set
-import Data.Text                                   (Text)
 import Data.Text                                   qualified as Text
-import Data.Time                                   (nominalDiffTimeToSeconds)
 import Data.Time.Clock                             (NominalDiffTime)
-import Data.Time.Format                            (defaultTimeLocale,
-                                                    formatTime)
 import Data.Time.LocalTime                         (ZonedTime, getZonedTime,
                                                     zonedTimeToUTC)
 import Data.Typeable                               (Typeable)
@@ -122,7 +119,6 @@ import System.Directory.OsPath                     qualified as System.Directory
 import System.DiskSpace                            (DiskUsage (..),
                                                     getDiskUsage)
 import System.IO.Error                             (isDoesNotExistError)
-import Text.Printf                                 qualified as Printf
 
 -- Public interface
 
@@ -309,15 +305,6 @@ getDiskUsageInfo path = do
     , diskTotal = FileSize $ fromIntegral d.diskTotal
     }
 
-instance Show DiskUsageInfo where
-  show d =
-    percentStr <> " (" <> show d.diskUsed <> " / " <> show d.diskTotal <> ")"
-    where
-      percentStr = Printf.printf "%.1f%%" percent
-      used' = fromIntegral d.diskUsed :: Double
-      total' = fromIntegral d.diskTotal :: Double
-      percent = 100 * (used' / total')
-
 data DiskUsageInfoWithTime = MkDiskUsageWithTime DiskUsageInfo ZonedTime
   deriving (Generic, Binary)
 
@@ -327,10 +314,6 @@ instance Eq DiskUsageInfoWithTime where
 instance Ord DiskUsageInfoWithTime where
   compare (MkDiskUsageWithTime d t) (MkDiskUsageWithTime d' t') =
     compare (d, zonedTimeToUTC t) (d', zonedTimeToUTC t')
-
--- Same datetime formatting as in Hyperion.Log
-instance Show DiskUsageInfoWithTime where
-  show (MkDiskUsageWithTime d t) = show d ++ " " ++ formatTime defaultTimeLocale "[%a %D %X]" t
 
 -- Use strict data types to prevent space leaks
 data Stats = MkStats
@@ -394,45 +377,33 @@ zeroStats = MkStats 0 0 0 0 0 0 0 0 0 0 0 0 0 0 Nothing Nothing
 instance Monoid Stats where
   mempty = zeroStats
 
-statsToText :: Stats -> Text
-statsToText stats = Text.pack $ intercalate endl ("Stats" : items) where
-  endl = "\n  "
-  showKeyVal :: Show a => String -> a -> String
-  showKeyVal key value = key <> ": " <> show value
-  showKeyGetVal :: Show a => String -> (Stats -> a) -> String
-  showKeyGetVal key getValue = showKeyVal key (getValue stats)
-  items =
-    [ showKeyGetVal "Files fetched" filesFetched
-    , showKeyGetVal "Bytes fetched" bytesFetched
-    , showKeyGetVal "Max file size" maxFileSize
-    , showKeyGetVal "File fetch duplicates" fileFetchDuplicates
-    , showKeyGetVal "Files removed" filesRemoved
-    , showKeyGetVal "Fetch errors" fetchErrors
-    , showKeyGetVal "Delete errors" removeErrors
-    , showKeyGetVal "Real time" realTime
-    , showKeyGetVal "Real fetch time" realFetchTime
-    , showKeyGetVal "Real delete time" realDeleteTime
-    , showKeyGetVal "Parallel time" parallelTime
-    , showKeyGetVal "Max FetchFile time" maxFetchFileTime
-    , showKeyGetVal "Max DeleteFile time" maxDeleteFileTime
-    , showKeyGetVal "Max total size (including reserved)" maxTotalSize
-    , showKeyGetVal "Initial disk usage" initialDiskUsage
-    , showKeyGetVal "Max disk usage" maxDiskUsage
-    , showKeyVal "Effective fetch speed, MB/s" fetchSpeedMBs
-    , showKeyVal "Effective delete speed, files/s" deleteSpeed
-    ]
-  realFetchSeconds = nominalDiffTimeToSeconds stats.realFetchTime
-  -- TODO: we use 1 KB = 1000 B for file sizes, but here 1 KB = 1024 B.
-  -- Shall we use 1000 here as well?
-  megabytes = (fromIntegral stats.bytesFetched) / 1024 / 1024
-  fetchSpeedMBs =
-    if realFetchSeconds == 0 then 0
-    else megabytes / realFetchSeconds
-  realDeleteSeconds = nominalDiffTimeToSeconds stats.realDeleteTime
-  deleteSpeed =
-    if realDeleteSeconds == 0 then 0
-    else (fromIntegral stats.filesRemoved) / realDeleteSeconds
-
+-- | The statistics as fields of a log entry. A rate is 0 if nothing was done.
+statsFields :: Stats -> [Series]
+statsFields stats =
+  [ "filesFetched"            .= stats.filesFetched
+  , "bytesFetched"            .= stats.bytesFetched
+  , "largestFetchedFileBytes" .= stats.maxFileSize
+  , "fetchDuplicates"         .= stats.fileFetchDuplicates
+  , "filesRemoved"            .= stats.filesRemoved
+  , "fetchErrors"             .= stats.fetchErrors
+  , "removeErrors"            .= stats.removeErrors
+  , "busySeconds"             .= stats.realTime
+  , "fetchSeconds"            .= stats.realFetchTime
+  , "deleteSeconds"           .= stats.realDeleteTime
+  , "requestSeconds"          .= stats.parallelTime
+  , "maxFetchFileSeconds"     .= stats.maxFetchFileTime
+  , "maxDeleteFileSeconds"    .= stats.maxDeleteFileTime
+  , "maxTotalBytes"           .= stats.maxTotalSize
+  , "initialDiskUsedBytes"    .= fmap used stats.initialDiskUsage
+  , "maxDiskUsedBytes"        .= fmap used stats.maxDiskUsage
+  , "bytesFetchedPerSecond"   .= per stats.realFetchTime (fromIntegral stats.bytesFetched)
+  , "filesDeletedPerSecond"   .= per stats.realDeleteTime (fromIntegral stats.filesRemoved)
+  ]
+  where
+    used (MkDiskUsageWithTime d _) = d.diskUsed
+    per :: NominalDiffTime -> Double -> Double
+    per 0 _         = 0
+    per time amount = amount / realToFrac time
 
 data FileState
   -- Reserve space for a file to be fetched or created.
@@ -587,7 +558,7 @@ removeFile config (VirtualFilePath path) =
       Left _  -> RemoveDoesNotExist
       Right _ -> RemoveSuccess
   else do
-    Log.err $ "NodeLocalFileManager should not remove global files! Requested file removal: " <> show path
+    Log.valueAt Log.Error "NodeLocalFileManager should not remove global files! Requested file removal" path
     return RemoveError
 
 runWithRetryTimeout
@@ -609,7 +580,7 @@ runWithRetryTimeout policy description action = do
   case asyncResult of
     AsyncDone res -> return $ Just res
     _ -> do
-      Log.err $ "Failed to complete task: " <> show (description, selfPid, asyncResult, policy)
+      Log.valueAt Log.Error "Failed to complete task" (description, selfPid, asyncResult, policy)
       return Nothing
 
 tryDownloadFile :: State -> TimeStamp -> TWorkerPool -> ClusterFilePath -> Process DownloadFileResult
@@ -656,7 +627,7 @@ tryDownloadFile state timeStamp workerPool clusterFilePath = bracket acquire rel
       Just (FileFetchError, _, _)  -> return DownloadError
       -- Wait until other task finishes fetching
       Just (FileFetching, _, _) -> do
-        Log.info "Waiting for other task to finish fetching" clusterFilePath
+        Log.debug "Waiting for other task to finish fetching" clusterFilePath
         otherState <- liftIO $ atomically $ do
           fileStates <- readTVar fileStatesVar
           let otherState' = lookupFileState virtualFilePath fileStates
@@ -710,18 +681,18 @@ tryRemoveFile config fileStatesVar file = do
   case lookupFileState file fileStates of
     Nothing -> return RemoveDoesNotExist
     Just (FileFetching, _, _) -> do
-      Log.err $ "Trying to delete file that is being fetched: " <> show file
+      Log.valueAt Log.Error "Trying to delete file that is being fetched" file
       return RemoveError
     Just (FileReserved, _, _) -> do
-      Log.err $ "Trying to delete file that is being reserved: " <> show file
+      Log.valueAt Log.Error "Trying to delete file that is being reserved" file
       return RemoveError
     Just (_, _, usageCount) | usageCount > 0 -> do
-      Log.err $ "Trying to delete file that is being used: " <> show (usageCount, file)
+      Log.valueAt Log.Error "Trying to delete file that is being used" (usageCount, file)
       return RemoveError
     -- FileCreated, FileFetched or FileFetchError
     Just _ -> do
       res <- removeFile config file `catch` \(e :: IOException) -> do
-        Log.err $ "Failed to delete file: " <> show (file, e)
+        Log.valueAt Log.Error "Failed to delete file" (file, e)
         return RemoveError
       -- Also after a failure, when the file still takes up space: nobody asks again.
       liftIO $ atomically $ modifyTVar' fileStatesVar $ deleteFileState file
@@ -761,7 +732,7 @@ deleteFilesAndUpdateStats config state files = do
 fetchFileAndUpdateStats :: State -> TimeStamp -> TWorkerPool -> ClusterFilePath -> Process Response
 fetchFileAndUpdateStats state timeStamp workerPool clusterFilePath = do
   (time, res) <- measureRealTime $ tryDownloadFile state timeStamp workerPool clusterFilePath
-  Log.text $ "Fetched: " <> Log.showText (res, time, clusterFilePath)
+  Log.debug "Fetched" (res, time, clusterFilePath)
   addToStatsVar state.statsVar $ zeroStats { parallelTime = time, maxFetchFileTime = time }
   case res of
     DownloadSuccess bytes -> do
@@ -826,7 +797,7 @@ tryDeleteUnusedFiles config state fileStates requiredSize = do
       if totalDeletedSize >= requiredSize then
         return totalDeletedSize
       else do
-        Log.text $ "Removing unused file " <> Log.showText (path, size)
+        Log.debug "Removing unused file" (path, size)
         res <- deleteFileAndUpdateStats config state path
         case res of
           FileDeleted -> go (totalDeletedSize + size) rest
@@ -834,23 +805,17 @@ tryDeleteUnusedFiles config state fileStates requiredSize = do
             -- Something could have happened to this file because of a concurrent reqeust
             -- (note that our function is non-atomic).
             -- We simply skip this file and try to delete the next one.
-            Log.warn "Failed to remove unused file: " (res, path)
+            Log.warn "Failed to remove unused file" (res, path)
             go totalDeletedSize rest
 
   totalDeletedSize <- go 0 unusedFetchFiles
   when (totalDeletedSize > 0) $
     if totalDeletedSize < requiredSize then
-      Log.text $
-      "WARN: Removing unused files: required "
-      <> Log.showText requiredSize
-      <> ", but removed only "
-      <> Log.showText totalDeletedSize
+      Log.warn "Removed fewer unused files than needed (size needed, size removed)"
+        (requiredSize, totalDeletedSize)
     else
-      Log.text $
-      "Removing unused files: required "
-      <> Log.showText requiredSize
-      <> ", successfully removed "
-      <> Log.showText totalDeletedSize
+      Log.info "Removed unused files (size needed, size removed)"
+        (requiredSize, totalDeletedSize)
 
   return totalDeletedSize
 
@@ -922,8 +887,8 @@ reserveFilesAndUpdateStats config state fileSizeMap inputs = do
   addToStatsVar state.statsVar $ zeroStats { parallelTime = time}
   case res of
     ReserveSuccess           -> pure ()
-    ReserveLimitExceeded _ _ -> Log.text $ "WARN: Cannot reserve disk space: " <> Log.showText res
-    ReserveError errorString -> Log.err errorString
+    ReserveLimitExceeded _ _ -> Log.warn "Cannot reserve disk space" res
+    ReserveError errorString -> Log.textAt Log.Error (Text.pack errorString)
     _                        -> Log.throwError $ "reserveFilesAndUpdateStats: unexpected Response: " ++ show res
   return res
 
@@ -981,7 +946,7 @@ registerFilesAndUpdateStats config state fileSizeMap = do
   addToStatsVar state.statsVar $ zeroStats { parallelTime = time}
   case res of
     RegisterSuccess -> pure () -- Log.info "Registered" (res, time, fileSizeMap)
-    RegisterError errorString -> Log.err errorString
+    RegisterError errorString -> Log.textAt Log.Error (Text.pack errorString)
     _ -> Log.throwError $ "registerFilesAndUpdateStats: unexpected Response: " ++ show res
   return res
 
@@ -1016,7 +981,7 @@ addUsagesAndUpdateStats usageCount state files = do
   addToStatsVar state.statsVar $ zeroStats { parallelTime = time}
   case res of
     ChangeActiveUsagesSuccess -> pure ()
-    ChangeActiveUsagesError err -> Log.err err
+    ChangeActiveUsagesError err -> Log.textAt Log.Error (Text.pack err)
     _ -> Log.throwError $ "addUsagesAndUpdateStats: unexpected Response: " ++ show res
   return res
 
@@ -1054,7 +1019,7 @@ downloadNodeLoop fileSender config activeDownloadRequestsVar queue = do
       res <- withAnyWorker workerPool (downloadOnWorker timeStamp description filePath)
         -- For example, the ReusableWorker is lost. The fetch waits for this answer.
         `catch` \(e :: SomeException) -> do
-          Log.err $ description <> " failed: " <> show e
+          Log.valueAt Log.Error (Text.pack description <> " failed") e
           answer DownloadError
           throwM e
       answer res
@@ -1116,7 +1081,7 @@ downloadLoop config (FileSenders senderMap) queue = do
     (timeStamp, clusterFilePath, workerPool, resVar) <- liftIO $ atomically $ readTQueue queue
     case clusterFilePath of
       GlobalFilePath _ -> do
-        Log.err $ "NodeLocalFileManager can fetch only NodeLocalFilePath, but received " <> show clusterFilePath
+        Log.valueAt Log.Error "NodeLocalFileManager can fetch only NodeLocalFilePath, but received" clusterFilePath
         liftIO $ atomically $ writeTVar resVar $ Just DownloadError
       NodeLocalFilePath node filePath -> do
         let
@@ -1187,16 +1152,16 @@ mainLoop config fileSenders startupPort = do
             { maxDiskUsage = diskUsage
             , initialDiskUsage = if isFirstTime then diskUsage else Nothing
             }
-          Log.text $ "Local disk usage: "  <> Log.showText d
-
           stats <- readTVarIO state.statsVar
           fileStates <- readTVarIO state.fileStatesVar
-              -- Log.info doesn't look good (extra spacing etc.)
-          Log.text $ "(totalSize, maxTotalSize, totalSizeByFileState): " <> Log.showText
-            ( getTotalSize fileStates
-            , stats.maxTotalSize
-            , Map.toList $ totalSizeByFileState fileStates
-            )
+          Log.event "Local disk"
+            [ "diskUsedBytes"     .= d.diskUsed
+            , "diskBytes"         .= d.diskTotal
+            , "totalBytes"        .= getTotalSize fileStates
+            , "maxTotalBytes"     .= stats.maxTotalSize
+            , "totalBytesByState" .=
+                Map.mapKeys Log.showText (totalSizeByFileState fileStates)
+            ]
 
           -- For the first run, we compare `config.localStorageSize` with actual `diskAvail`.
           -- TODO: shall we also set config.localStorageSize e.g. to 90% of available space?
@@ -1218,7 +1183,7 @@ mainLoop config fileSenders startupPort = do
 
     printStats = do
       stats <- liftIO $ readTVarIO state.statsVar
-      Log.text $ "NodeLocalFileManager: Statistics: " <> statsToText stats
+      Log.event "NodeLocalFileManager: Statistics" (statsFields stats)
 
     -- Temporarily increment activeCount request counter while running a task (Fetch or Delete request).
     withActiveCounter countTVar = bracket_ acquire release where
@@ -1231,7 +1196,7 @@ mainLoop config fileSenders startupPort = do
     processRequestAsync activeRequestCountVar responsePort getResponse = spawnForService selfPid $
       withActiveCounter activeRequestCountVar $ do
         response <- getResponse
-        Log.info "Sending Response" (responsePort, response)
+        Log.debug "Sending Response" (responsePort, response)
         sendChan responsePort response
 
 
@@ -1240,8 +1205,8 @@ mainLoop config fileSenders startupPort = do
       case request of
         -- There can be thousands of names, the same for all nodes. Writing them out here
         -- would hold up the next requests, so the file service does it, once.
-        Delete filePaths _ -> Log.info "Received Request: Delete, number of files" (length filePaths)
-        _                  -> Log.info "Received Request" request
+        Delete filePaths _ -> Log.debug "Received Request: Delete, number of files" (length filePaths)
+        _                  -> Log.debug "Received Request" request
       _ <- case request of
         Fetch filePaths workers responsePort ->
           processRequestAsync activeFetchRequestCountVar responsePort $

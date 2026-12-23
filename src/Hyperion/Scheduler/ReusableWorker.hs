@@ -49,7 +49,7 @@ withLocalReusableWorker :: (ReusableWorker -> Process a) -> Process a
 withLocalReusableWorker = bracket acquire release where
   acquire = do
     workerPid <- spawnLocal workerMain
-    Log.info "Spawned local ReusableWorker" workerPid
+    Log.debug "Spawned local ReusableWorker" workerPid
     return $ ReusableWorker workerPid
   release (ReusableWorker pid) = shutdown pid
 
@@ -66,7 +66,7 @@ spawnRemoteReusableWorker workerAddr logPath = do
   where
   startReusableWorker :: SendPort ProcessId -> Process ()
   startReusableWorker sendPort = do
-    Log.text "Start ReusableWorker"
+    Log.textAt Log.Debug "Start ReusableWorker"
     selfPid <- getSelfPid
     sendChan sendPort selfPid
     workerMain
@@ -74,7 +74,7 @@ spawnRemoteReusableWorker workerAddr logPath = do
 deleteReusableWorker :: RemoteService -> Process ()
 deleteReusableWorker service = do
   -- TODO for debug
-  Log.info "deleteReusableWorker" service.pid
+  Log.debug "deleteReusableWorker" service.pid
   unlink service.pid
   stopRemoteService shutdown service
 

@@ -22,14 +22,17 @@ import Control.DeepSeq                              (force)
 import Control.Distributed.Process                  (getSelfPid)
 import Control.Distributed.Process.Async            (Async)
 import Control.Distributed.Process.Async            qualified as Async
-import Control.Exception                            (evaluate)
+import Control.Exception                            (ErrorCall, evaluate)
 import Control.Monad                                (foldM, forM_, forever,
                                                      unless, void, when)
-import Control.Monad.Catch                          (Handler (..), catches,
-                                                     finally, onException)
+import Control.Monad.Catch                          (Handler (..), catch,
+                                                     catches, finally,
+                                                     onException, throwM)
 import Control.Monad.IO.Class                       (liftIO)
 import Control.Monad.Reader                         (lift)
 import Control.Monad.Writer                         (Writer, runWriter, tell)
+import Data.Aeson                                   ((.=))
+import Data.Aeson.Key                               qualified as Key
 import Data.IORef                                   (IORef, newIORef)
 import Data.List.Extra                              (partition)
 import Data.List.NonEmpty                           (NonEmpty (..))
@@ -46,6 +49,7 @@ import Data.Time.Clock                              (UTCTime, addUTCTime,
                                                      getCurrentTime)
 import Hyperion                                     (Job, Process, RemoteError)
 import Hyperion.Log                                 qualified as Log
+import Hyperion.OsString                            (toText)
 import Hyperion.Scheduler.ConcurrentQueue           (ConcurrentQueue,
                                                      flushQueue, newQueue,
                                                      readAndFlushQueue,
@@ -53,7 +57,7 @@ import Hyperion.Scheduler.ConcurrentQueue           (ConcurrentQueue,
 import Hyperion.Scheduler.Config                    (Config (..))
 import Hyperion.Scheduler.FilePath                  (ClusterFilePath (..),
                                                      VirtualFilePath (..),
-                                                     isNodeLocal,
+                                                     getAddr, isNodeLocal,
                                                      toClusterFilePath)
 import Hyperion.Scheduler.FileService               (FileService, Response (..),
                                                      decrementActiveFileUsages,
@@ -242,7 +246,7 @@ runNodeLoop
           ReserveLimitExceeded _ _ -> do
             -- TODO: if all CPUs are free, shall we try to run the next task? Makes sense if it would help with cleanup.
             -- TODO: if all CPUs on all nodes are free, we should definitely do something. Either take another task or throw error and exit.
-            Log.text $ "WARN: Cannot dequeue task, waiting until more local storage space becomes available: " <> Log.showText
+            Log.warn "Cannot dequeue task, waiting until more local storage space becomes available"
               -- TODO: we print only one of the files to make logs more compact
               (response, node.address, taskTag t, listToMaybe $ Map.toAscList localFileSizes)
             pure False
@@ -299,7 +303,7 @@ runNodeLoop
     -- Run a RemoteTask and update NodeStatus when the task is
     -- finished.
     remoteRunAndUpdateNodeStatus :: (EstimatedTask a, NumCPUs) -> Job ()
-    remoteRunAndUpdateNodeStatus t@(task, numCpus) = withWorkersFromPool workerPool node.address numCpus $ \workers -> do
+    remoteRunAndUpdateNodeStatus t@(task, numCpus) = withWorkersFromPool workerPool node.address numCpus $ \workers -> namingTheTaskIfItFails workers $ do
       -- TODO:
       -- Resolve input/output file paths from taskInfo, using pathResolveMapVar. Put output files to Data.Bimap?
       let localVirtualPaths = Set.filter (isNodeLocal config) $ taskInputPaths task
@@ -346,9 +350,8 @@ runNodeLoop
       -- TODO change API to make it clear and explicit?
       let firstWorker = listToMaybe workers
 
-      -- TODO for debug
       selfPid <- lift getSelfPid
-      Log.info "remoteRunTask (masterPid,workerId,tag,numCPUs,priority,outputPaths)"
+      Log.debug "remoteRunTask (masterPid,workerId,tag,numCPUs,priority,outputPaths)"
         (selfPid, workerCpuIdToString <$> (.workerId) <$> firstWorker, taskTag task, numCpus, taskQueue.elemPriority task, taskOutputPaths task)
 
       start <- liftIO getCurrentTime
@@ -399,6 +402,19 @@ runNodeLoop
       -- NB: this should be the last operation, since the nodeLoop process is killed
       -- after monitorProgressAndDeps reads the last task from finishedTaskQueue!
       liftIO $ writeQueue finishedTaskQueue task
+      where
+        -- An error of a worker does not say what it was running. A task that is
+        -- stopped because another one failed ends with other exceptions than an
+        -- 'ErrorCall', which is what 'Log.throwError' throws.
+        namingTheTaskIfItFails workers go = go `catch` \(e :: ErrorCall) -> do
+          Log.eventAt Log.Error "The task that failed"
+            [ "tag"                  .= taskTag task
+            , "cpu"                  .= (workerCpuIdToString . (.workerId) <$> listToMaybe workers)
+            , "cpus"                 .= numCpus
+            , "memoryScheduledBytes" .= taskMemoryCapped node.memory task
+            , "outputs"              .= [path | VirtualFilePath path <- Set.toList (taskOutputPaths task)]
+            ]
+          throwM e
 
     getAndRunTasks :: Job ()
     getAndRunTasks = do
@@ -422,7 +438,7 @@ cleanupLoop config fileService stallDetector cleanupQueue = lift go where
       checkResponse response = case response of
         FileDeleted -> pure ()
         FileDoesNotExist -> pure ()
-        _ -> do Log.err $ "Unexpected response: " <> show (response, localPaths)
+        _ -> do Log.valueAt Log.Error "Unexpected response" (response, localPaths)
 
     localResponses <- deleteFilesFromAllNodes fileService localPaths
     mapM_ checkResponse localResponses
@@ -478,16 +494,17 @@ monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finished
   _ <- lift $ Async.cancelWait monitorStallingHandle
 
   finish <- liftIO getCurrentTime
-  Log.info "Finished" ( catMaybes (Map.keys initProgressMap)
-                      , diffUTCTime finish start
-                      )
+  Log.event "Finished"
+    [ "tags"    .= catMaybes (Map.keys initProgressMap)
+    , "seconds" .= diffUTCTime finish start
+    ]
   where
-    -- TODO: Order the tags appropriately
-    -- TODO: Properly indent the progress bars
     report progressMap = do
-      ProgressMap.displayLog progressMap
+      Log.event "Progress" (ProgressMap.fields progressMap)
       nodeStatuses <- liftIO $ traverse readShared nodeStatusMap
-      Log.text $ "Nodes: \n" <> NodeStatus.display (Map.elems nodeStatuses)
+      Log.event "Nodes"
+        [ Key.fromText (toText (getAddr node.address)) .= status
+        | (node, status) <- Map.toList nodeStatuses ]
 
     reportIfAfterInterval lastReportTime progressMap = do
       now <- liftIO getCurrentTime
@@ -595,7 +612,6 @@ runTaskMap config deadline taskMap = do
           ]
         fileSizeEstimates = Map.unions $ map toFileSizeMap $ Set.toList $ TaskGraph.keys taskGraph
 
-      -- TODO for debug
       Log.info "initialAllocs (node, numTasks)" $ Map.map Map.size initialAllocs
       -- NB: don't forget to call `notifyChangeM taskQueueNotifier` on any event
       --   that should trigger retrying in `blockUntilNewTask`!

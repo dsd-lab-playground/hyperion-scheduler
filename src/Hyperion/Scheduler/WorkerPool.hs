@@ -44,6 +44,7 @@ import Control.Monad.Catch                (MonadMask, bracket, bracketOnError,
 import Control.Monad.Cont                 (ContT (..), evalContT)
 import Control.Monad.Reader               (asks)
 import Control.Monad.Trans                (MonadIO, lift, liftIO)
+import Data.Aeson                         ((.=))
 import Data.Binary
 import Data.ByteString.Lazy               (ByteString)
 import Data.Map.Strict                    (Map, (!))
@@ -152,16 +153,6 @@ remoteRunOnReusableWorker w closure = do
 
 type TimeNanoSec = Word64
 
--- For pretty-printing
-data Stats = Stats
-  { numWorkers               :: !Int
-  , realTime                 :: NominalDiffTime
-  , averageBusyWorkers       :: Double
-  , averageWorkerUtilization :: Double
-  }
-  deriving (Show)
-
-
 data NodeWorkerPool = NodeWorkerPool
   { workerMap   :: Map WorkerCpuId TWorker
   , idleWorkers :: ConcurrentQueue WorkerCpuId
@@ -241,8 +232,12 @@ withWorkerPool nodes go = do
       realTime' :: NominalDiffTime = (fromIntegral realTime) / 1e9
       averageBusyWorkers :: Double = (fromIntegral cpuTime) / (fromIntegral realTime)
       workerUtilization :: Double = averageBusyWorkers / (fromIntegral numWorkers)
-    Log.info "Shutdown WorkerPool" $ Stats
-      numWorkers realTime' averageBusyWorkers workerUtilization
+    Log.event "WorkerPool: Statistics"
+      [ "workers"            .= numWorkers
+      , "seconds"            .= realTime'
+      , "averageBusyWorkers" .= averageBusyWorkers
+      , "utilization"        .= workerUtilization
+      ]
 
 
 -- RAII for taking one or more idle CPUs on a given node
