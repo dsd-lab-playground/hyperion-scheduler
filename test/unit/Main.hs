@@ -13,6 +13,7 @@ import Hyperion.Scheduler.Test.SharedTest           qualified as SharedTest
 import Hyperion.Scheduler.Test.StallDetectorTest    qualified as StallDetectorTest
 import Hyperion.Scheduler.Test.StorageStrategyTest  qualified as StorageStrategyTest
 import Hyperion.Scheduler.Test.StoreFileTest        qualified as StoreFileTest
+import Hyperion.Scheduler.Test.TakeTaskTest         qualified as TakeTaskTest
 import Hyperion.Scheduler.Test.TaskChainTest        qualified as TaskChainTest
 import Hyperion.Scheduler.Test.TaskDistributionTest qualified as TaskDistributionTest
 import Hyperion.Scheduler.Test.TaskFilesTest        qualified as TaskFilesTest
@@ -40,3 +41,4 @@ main = do
   RemoteServiceTest.runTest
   TaskDistributionTest.runTest
   StallDetectorTest.runTest
+  TakeTaskTest.runTest

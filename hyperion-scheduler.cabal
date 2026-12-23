@@ -35,6 +35,7 @@ library
       Hyperion.Scheduler.RunTasks.Report
       Hyperion.Scheduler.RunTasks.Shared
       Hyperion.Scheduler.RunTasks.StallDetector
+      Hyperion.Scheduler.RunTasks.TakeTask
       Hyperion.Scheduler.RunTasks.TaskDistribution
       Hyperion.Scheduler.RunTasks.TaskPriority
       Hyperion.Scheduler.RunTasks.TChangeNotifier
@@ -151,6 +152,7 @@ test-suite hyperion-scheduler-unit-test
       Hyperion.Scheduler.Test.StallDetectorTest
       Hyperion.Scheduler.Test.StorageStrategyTest
       Hyperion.Scheduler.Test.StoreFileTest
+      Hyperion.Scheduler.Test.TakeTaskTest
       Hyperion.Scheduler.Test.TaskChainTest
       Hyperion.Scheduler.Test.TaskDistributionTest
       Hyperion.Scheduler.Test.TaskFilesTest
@@ -171,6 +173,7 @@ test-suite hyperion-scheduler-unit-test
     , directory
     , distributed-process
     , distributed-process-async
+    , distributed-process-extras
     , exceptions
     , filepath
     , hyperion

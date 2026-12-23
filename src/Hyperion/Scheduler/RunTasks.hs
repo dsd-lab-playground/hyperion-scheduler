@@ -30,6 +30,7 @@ import Control.Monad.Catch                          (Handler (..), catches,
 import Control.Monad.IO.Class                       (liftIO)
 import Control.Monad.Reader                         (lift)
 import Control.Monad.Writer                         (Writer, runWriter, tell)
+import Data.IORef                                   (IORef, newIORef)
 import Data.List.Extra                              (partition)
 import Data.List.NonEmpty                           (NonEmpty (..))
 import Data.List.NonEmpty                           qualified as NonEmpty
@@ -59,7 +60,6 @@ import Hyperion.Scheduler.FileService               (FileService, Response (..),
                                                      deleteFilesFromAllNodes,
                                                      deleteGlobalFiles,
                                                      fetchFilesToNode,
-                                                     incrementActiveFileUsages,
                                                      registerFilesOnNode,
                                                      reserveFilesOnNode,
                                                      withFileService)
@@ -85,6 +85,7 @@ import Hyperion.Scheduler.RunTasks.StallDetector    (StallDetector,
                                                      recordSettled,
                                                      recordStarted,
                                                      waitForStall)
+import Hyperion.Scheduler.RunTasks.TakeTask         (takeTask)
 import Hyperion.Scheduler.RunTasks.TaskDistribution (CPUAllocation,
                                                      allocateCpusToTasks,
                                                      distributeInitialTasks)
@@ -156,6 +157,8 @@ runNodeLoop
   -> TPrioQueue TaskPriority (EstimatedTask a)
   -> TChangeNotifier
   -> Lock
+  -> IORef Bool
+  -- ^ Whether the node's last request for disk space was refused (see 'takeTask')
   -> Shared IO FileSizeMap
   -> Shared IO FilePathResolveMap
   -> ConcurrentQueue (EstimatedTask a)
@@ -172,6 +175,7 @@ runNodeLoop
   taskQueue
   taskQueueNotifier
   taskQueueLock
+  lastRefusedVar
   fileSizeMapVar
   pathResolveMapVar
   finishedTaskQueue
@@ -200,7 +204,7 @@ runNodeLoop
     reserveLocalTaskFiles t = do
       let localFiles = Set.filter (isNodeLocal config) $ Set.union (taskInputPaths t) (taskOutputPaths t)
       localFileSizes <- liftIO $ Shared.withRead fileSizeMapVar $ flip Map.restrictKeys localFiles
-      response <- reserveFilesOnNode fileService localFileSizes node.address
+      response <- reserveFilesOnNode fileService localFileSizes (taskInputPaths t) node.address
       return (response, localFileSizes)
 
     -- Try to take the first element of the taskQueue.
@@ -214,61 +218,37 @@ runNodeLoop
       let
         freeMem  = node.memory - status.memoryInUse
         freeCpus = node.cpus   - status.cpusInUse
-      (maybeTask, mNextTaskInQueue) <-
+      result <-
         if freeCpus > 0 then
           dequeueTask freeMem freeCpus
         -- Optimize for the case (freeCpus == 0), avoid extra synchronization in dequeueTask
         else
-          pure (Nothing, Nothing)
+          pure $ Left Nothing
       liftIO $ atomically $ recordAttempt stallDetector node numChanges $
-        if isNothing maybeTask then mNextTaskInQueue else Nothing
-      pure maybeTask
+        either id (const Nothing) result
+      pure $ either (const Nothing) Just result
 
-    -- Remove a task from the taskQueue if it has memory less than freeMem
-    -- and try to reserve space for input/output files on the local storage.
-    -- In case of success, returns (read taskQueue, tryPeek taskQueue)
-    -- In case of failure (taskQueue is empty or the tasks are too big),
-    --   returns (Nothing, tryPeek taskQueue)
-    -- NB: we return the second element (the first remaining task in taskQueue) here
-    --     instead of calling `tryPeek taskQueue` later
-    --     to ensure `atomic` behaviour guarded by taskQueueLock.
-    --     This ensures that the correct task is passed to recordAttempt.
+    -- Take the first task of the taskQueue, if it fits in the given memory and
+    -- CPUs and its files fit on the local storage. Otherwise returns that first
+    -- task, 'Nothing' if the queue is empty.
     dequeueTask
       :: MemorySize -> NumCPUs
-      -> Job (Maybe (EstimatedTask a), Maybe (EstimatedTask a))
-    dequeueTask freeMem freeCpus = lift $ withLock taskQueueLock $ do
-      maybeTask <- liftIO $ atomically $ TPrioQueue.tryPeek taskQueue
-      case maybeTask of
-        Just t -> do
-          if (taskMemoryCapped node.memory t <= freeMem && taskMinThreads InProgressRun t <= freeCpus) then do
-            (response, localFileSizes) <- reserveLocalTaskFiles t
-            case response of
-              ReserveSuccess -> do
-                -- Mark input files as used, so they won't be deleted until the task finishes.
-                -- NB: this should be done now (and not in remoteRunAndUpdateNodeStatus before/after fetching)
-                -- to ensure that the Reserve request from the next `dequeueTask` will not try to delete these files.
-                incrementActiveFileUsages fileService (taskInputPaths t) node.address
-                (newTask, mNextTaskInQueue) <- liftIO $ atomically $ do
-                  liftA2 (,) (TPrioQueue.read taskQueue) (TPrioQueue.tryPeek taskQueue)
-                notifyChangeM taskQueueNotifier
-                if (newTask /= t) then do
-                  let taskInfo' task = (taskTag task, taskOutputPaths task)
-                  Log.throwError $
-                    "Non-atomic dequeueTask: someone else modified taskQueue without taking taskQueueLock! (peekTask,readTask): "
-                    ++ show (taskInfo' t, taskInfo' newTask)
-                else
-                  return $ (Just newTask, mNextTaskInQueue)
-              ReserveLimitExceeded _ _ -> do
-                -- TODO: if all CPUs are free, shall we try to run the next task? Makes sense if it would help with cleanup.
-                -- TODO: if all CPUs on all nodes are free, we should definitely do something. Either take another task or throw error and exit.
-                Log.text $ "WARN: Cannot dequeue task, waiting until more local storage space becomes available: " <> Log.showText
-                  -- TODO: we print only one of the files to make logs more compact
-                  (response, node.address, taskTag t, listToMaybe $ Map.toAscList localFileSizes)
-                pure (Nothing, maybeTask)
-              _ -> Log.throwError $ "Failed to reserve space for task files: " ++ show (response, localFileSizes)
-          else
-            pure (Nothing, maybeTask)
-        Nothing -> pure (Nothing, maybeTask)
+      -> Job (Either (Maybe (EstimatedTask a)) (EstimatedTask a))
+    dequeueTask freeMem freeCpus = lift $
+      takeTask taskQueue taskQueueNotifier taskQueueLock lastRefusedVar fits $ \t -> do
+        (response, localFileSizes) <- reserveLocalTaskFiles t
+        case response of
+          ReserveSuccess -> pure True
+          ReserveLimitExceeded _ _ -> do
+            -- TODO: if all CPUs are free, shall we try to run the next task? Makes sense if it would help with cleanup.
+            -- TODO: if all CPUs on all nodes are free, we should definitely do something. Either take another task or throw error and exit.
+            Log.text $ "WARN: Cannot dequeue task, waiting until more local storage space becomes available: " <> Log.showText
+              -- TODO: we print only one of the files to make logs more compact
+              (response, node.address, taskTag t, listToMaybe $ Map.toAscList localFileSizes)
+            pure False
+          _ -> Log.throwError $ "Failed to reserve space for task files: " ++ show (response, localFileSizes)
+      where
+        fits t = taskMemoryCapped node.memory t <= freeMem && taskMinThreads InProgressRun t <= freeCpus
 
     -- Grow newTasks by repeatedly dequeueing from the taskQueue until
     -- we have no more free cpus or memory. This operation is not
@@ -283,16 +263,16 @@ runNodeLoop
       let
         freeMem  = node.memory - status.memoryInUse - sum (fmap (taskMemoryCapped node.memory) newTasks)
         freeCpus = node.cpus   - status.cpusInUse   - sum (fmap (taskMinThreads InProgressRun) newTasks)
-      maybeTask <-
+      result <-
         if freeCpus > 0 then
-          fst <$> dequeueTask freeMem freeCpus
+          dequeueTask freeMem freeCpus
         -- Optimize for the case (freeCpus == 0), avoid extra synchronization in dequeueTask
         else
-          pure Nothing
+          pure $ Left Nothing
 
-      case maybeTask of
-        Just t  -> getMoreTasks (NonEmpty.cons t newTasks)
-        Nothing -> pure newTasks
+      case result of
+        Right t -> getMoreTasks (NonEmpty.cons t newTasks)
+        Left _  -> pure newTasks
 
     -- Block until there are available CPUs and the first task in the
     -- queue can fit in memory. When those conditions are met, dequeue
@@ -388,9 +368,6 @@ runNodeLoop
         RegisterSuccess -> pure ()
         _               -> Log.throwError $ "Failed to register output files: " ++ show (node.address, registerRes)
 
-      -- The tasks of the initial allocation were not counted as using their inputs.
-      -- They have none that are node-local (see validateNodeLocalInputs), and only
-      -- those are counted.
       lift $ decrementActiveFileUsages fileService (taskInputPaths task) node.address
 
       -- The summaries from the sizes the input files had when the task ran:
@@ -649,6 +626,7 @@ runTaskMap config deadline taskMap = do
         <- flip Map.traverseWithKey initialAllocs $
         \node alloc -> do
           nodeStatusVar <- liftIO $ newShared NodeStatus.empty
+          lastRefusedVar <- liftIO $ newIORef False
           -- TODO: move workerPool to nodeStatusVar?
           loopHandle <- asyncLinkedLocalJob $ do
             -- NB: If we don't catch an exception here, then
@@ -674,6 +652,7 @@ runTaskMap config deadline taskMap = do
               taskQueue
               taskQueueNotifier
               taskQueueLock
+              lastRefusedVar
               fileSizeMapVar
               pathResolveMapVar
               finishedTaskQueue

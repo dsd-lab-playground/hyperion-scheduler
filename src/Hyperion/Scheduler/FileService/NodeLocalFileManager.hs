@@ -14,9 +14,8 @@
 -- It can do the following things:
 -- - fetchFiles: fetch (Set NodeLocalFilePath) from other nodes to the local storage.
 -- - deleteFile: delete NodeLocalFilePath from the local storage.
--- - reserveFiles: reserve space for files to be fetched or created.
+-- - reserveFiles: reserve space for a task's files, to be fetched or created, and mark its input files as used.
 -- - registerFiles: register existing file sizes (e.g. created locally by some task).
--- - incrementActiveUsages: Mark files as currently used (e.g. input files for a task that will be submitted).
 -- - decrementActiveUsages: Decrement usage count (e.g. when a task finished).
 -- Fetched files with ActiveUsages = 0 can be deleted to free up space.
 --
@@ -40,7 +39,6 @@ module Hyperion.Scheduler.FileService.NodeLocalFileManager
   , deleteFiles
   , reserveFiles
   , registerFiles
-  , incrementActiveUsages
   , decrementActiveUsages
   ) where
 
@@ -174,14 +172,17 @@ fetchFiles manager files workers = do
 deleteFiles :: NodeLocalFileManager -> [VirtualFilePath] -> Process Response
 deleteFiles manager files = sendRequestAndGetResponse manager $ Delete files
 
--- Reserve space for files to be fetched or created.
-reserveFiles :: NodeLocalFileManager -> Map VirtualFilePath FileSize -> Process Response
-reserveFiles manager fileSizes = do
+-- | Reserve space for a task's files, to be fetched or created, and count those
+-- in the given set, its inputs, as used by one more task: until the count is back
+-- at zero, they are not deleted to make room for others. If the space cannot be
+-- reserved, nothing changes.
+reserveFiles :: NodeLocalFileManager -> Map VirtualFilePath FileSize -> Set VirtualFilePath -> Process Response
+reserveFiles manager fileSizes inputs = do
   let localFiles = Map.filterWithKey (\p _ -> isNodeLocalV manager.config p) fileSizes
   if Map.null localFiles then
     return ReserveSuccess
   else
-    sendRequestAndGetResponse manager $ Reserve localFiles
+    sendRequestAndGetResponse manager $ Reserve localFiles $ Set.intersection inputs (Map.keysSet localFiles)
 
 -- Register existing file sizes (e.g. created locally by some task).
 registerFiles :: NodeLocalFileManager -> Map VirtualFilePath FileSize -> Process Response
@@ -192,16 +193,6 @@ registerFiles manager fileSizes = do
     return RegisterSuccess
   else
     sendRequestAndGetResponse manager $ Register localFiles
-
--- Mark files as currently used by some task (e.g. input files).
-incrementActiveUsages :: NodeLocalFileManager -> Set VirtualFilePath -> Process Response
-incrementActiveUsages manager files = do
-  -- TODO: print error for global files?
-  let localFiles = Set.filter (isNodeLocalV manager.config) files
-  if Set.null localFiles then
-    return ChangeActiveUsagesSuccess
-  else
-    sendRequestAndGetResponse manager $ IncrementActiveUsages localFiles
 
 -- Decrement usage counter (e.g. for input files of a finished task).
 decrementActiveUsages :: NodeLocalFileManager -> Set VirtualFilePath -> Process Response
@@ -235,13 +226,12 @@ withNodeLocalFileManagers fileSenders nodesConfig go = evalContT $ do
 data Request
   = Fetch (Set ClusterFilePath) [ReusableWorker] (SendPort Response)
   | Delete [VirtualFilePath] (SendPort Response)
-  -- Reserve space for files of a certain size (to be fetched or created)
-  | Reserve (Map VirtualFilePath FileSize) (SendPort Response)
+  -- Reserve space for files of a certain size (to be fetched or created), and
+  -- count those in the set as used by one more task
+  | Reserve (Map VirtualFilePath FileSize) (Set VirtualFilePath) (SendPort Response)
   -- Register existing local files (created by some task)
   -- TODO: we can check file sizes by ourselves, but scheduler already has this information.
   | Register (Map VirtualFilePath FileSize) (SendPort Response)
-  -- TODO: use generic (AddActiveUsages Int ...)?
-  | IncrementActiveUsages (Set VirtualFilePath) (SendPort Response)
   | DecrementActiveUsages (Set VirtualFilePath) (SendPort Response)
   deriving (Generic, Binary, Show)
 
@@ -914,16 +904,19 @@ reserveFilesAndUpdateStats
   :: NodeLocalFileManagerConfig
   -> State
   -> Map VirtualFilePath FileSize
+  -> Set VirtualFilePath
   -> Process Response
-reserveFilesAndUpdateStats config state fileSizeMap = do
+reserveFilesAndUpdateStats config state fileSizeMap inputs = do
   let
     tryReserve :: VirtualFilePath -> FileSize -> Either String FileStates -> Either String FileStates
     tryReserve _ _ (Left err) = Left err
     tryReserve path size (Right fileStates) =
       case eitherNewState of
         Left err        -> Left err
-        Right fileState -> Right $ insertFileState path fileState fileStates
+        Right (fileState, size', usages) ->
+          Right $ insertFileState path (fileState, size', usages + newUsages) fileStates
       where
+        newUsages = if path `Set.member` inputs then 1 else 0
         eitherNewState = case lookupFileState path fileStates of
           Nothing -> Right (FileReserved, size, 0)
           Just oldState@(oldState', _, _) -> case oldState' of
@@ -1298,15 +1291,12 @@ mainLoop config fileSenders startupPort = do
         Delete filePaths responsePort ->
           processRequestAsync activeDeleteRequestCountVar responsePort $
           deleteFilesAndUpdateStats config state filePaths
-        Reserve fileSizeMap responsePort ->
+        Reserve fileSizeMap inputs responsePort ->
           processRequestAsync activeReserveRequestCountVar responsePort $
-          reserveFilesAndUpdateStats config state fileSizeMap
+          reserveFilesAndUpdateStats config state fileSizeMap inputs
         Register fileSizeMap responsePort ->
           processRequestAsync activeRegisterRequestCountVar responsePort $
           registerFilesAndUpdateStats config state fileSizeMap
-        IncrementActiveUsages files responsePort ->
-          processRequestAsync activeRegisterRequestCountVar responsePort $
-          addUsagesAndUpdateStats (ActiveUsages 1) state files
         DecrementActiveUsages files responsePort ->
           processRequestAsync activeRegisterRequestCountVar responsePort $
           addUsagesAndUpdateStats (ActiveUsages (-1)) state files

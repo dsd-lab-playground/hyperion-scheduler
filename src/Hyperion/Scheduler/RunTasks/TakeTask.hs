@@ -1,0 +1,67 @@
+-- | How a node takes its next task from the queue that all nodes share.
+module Hyperion.Scheduler.RunTasks.TakeTask
+  ( takeTask
+  ) where
+
+import Control.Concurrent.STM                      (atomically)
+import Control.Concurrent.Utils                    (Lock, withLock)
+import Control.Monad.Catch                         (MonadMask)
+import Control.Monad.IO.Class                      (MonadIO, liftIO)
+import Data.IORef                                  (IORef, readIORef,
+                                                    writeIORef)
+import Hyperion.Scheduler.RunTasks.TChangeNotifier (TChangeNotifier,
+                                                    notifyChangeM)
+import Hyperion.Scheduler.TPrioQueue               (TPrioQueue)
+import Hyperion.Scheduler.TPrioQueue               qualified as TPrioQueue
+
+-- | Takes the first task of the queue, if the node has room for it: if it 'fits'
+-- and then 'reserveFiles', a request to the node's file manager, succeeds.
+-- Otherwise the queue is as it was, and the result is its first task, if any.
+--
+-- The request can take long on a busy node, so the other nodes do not wait for
+-- it: the task is out of the queue and the lock is free. They may take the tasks
+-- behind it meanwhile, or fail to, so a task that is put back is announced as
+-- a change of the queue.
+--
+-- A node whose last request was refused keeps the lock during the next one. If
+-- that is refused too, no other node has seen the queue without the task, so there
+-- is nothing to announce. Otherwise nodes with full disks would wake each other
+-- for ever, and the run would never count as stalled.
+takeTask
+  :: forall m k a . (MonadIO m, MonadMask m, Ord k)
+  => TPrioQueue k a
+  -> TChangeNotifier
+  -> Lock
+  -> IORef Bool
+  -- ^ Whether the node's last request was refused. Each node has its own.
+  -> (a -> Bool)
+  -> (a -> m Bool)
+  -> m (Either (Maybe a) a)
+takeTask queue changes lock lastRefusedVar fits reserveFiles = do
+  lastRefused <- liftIO $ readIORef lastRefusedVar
+  if lastRefused
+    then withLock lock $ removeFirst >>= reserveOr putBack
+    else withLock lock removeFirst >>= reserveOr (\task -> do
+      withLock lock $ putBack task
+      notifyChangeM changes)
+  where
+    removeFirst = liftIO $ atomically $ do
+      first <- TPrioQueue.tryPeek queue
+      case first of
+        Just task | fits task -> Right <$> TPrioQueue.read queue
+        _                     -> pure $ Left first
+
+    putBack = TPrioQueue.write queue
+
+    reserveOr :: (a -> m ()) -> Either (Maybe a) a -> m (Either (Maybe a) a)
+    reserveOr _ (Left first) = pure $ Left first
+    reserveOr onRefused (Right task) = do
+      reserved <- reserveFiles task
+      liftIO $ writeIORef lastRefusedVar (not reserved)
+      if reserved
+        then do
+          notifyChangeM changes
+          pure $ Right task
+        else do
+          onRefused task
+          pure $ Left $ Just task

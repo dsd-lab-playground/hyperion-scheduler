@@ -27,7 +27,6 @@ module Hyperion.Scheduler.FileService
   , deleteFilesFromAllNodes
   , reserveFilesOnNode
   , registerFilesOnNode
-  , incrementActiveFileUsages
   , decrementActiveFileUsages
   ) where
 
@@ -148,29 +147,20 @@ deleteFilesFromAllNodes service files = doOnAllNodes service $ \node -> do
   where
     (localFiles, globalFiles) = partition (isNodeLocal service.config) files
 
-reserveFilesOnNode :: FileService -> Map VirtualFilePath FileSize -> WorkerAddr -> Process Response
-reserveFilesOnNode service fileSizes addr = reserveFiles (getFileManager service addr) fileSizes
+-- | Reserve space on the node for a task's files, and count its input files as
+-- used (see 'reserveFiles').
+reserveFilesOnNode :: FileService -> Map VirtualFilePath FileSize -> Set VirtualFilePath -> WorkerAddr -> Process Response
+reserveFilesOnNode service fileSizes inputs addr = reserveFiles (getFileManager service addr) fileSizes inputs
 
 registerFilesOnNode :: FileService -> Map VirtualFilePath FileSize -> WorkerAddr -> Process Response
 registerFilesOnNode service fileSizes addr = registerFiles (getFileManager service addr) fileSizes
 
--- | Count the files on the node as used by one more task: until the count is
--- back at zero, they are not deleted to make room for others. Throws if the
--- count cannot be changed, since then the scheduler has lost track of the files.
-incrementActiveFileUsages :: FileService -> Set VirtualFilePath -> WorkerAddr -> Process ()
-incrementActiveFileUsages service files addr =
-  checkUsagesChanged "count files as used" addr
-    =<< incrementActiveUsages (getFileManager service addr) files
-
--- | Count the files on the node as used by one task fewer. Throws like
--- 'incrementActiveFileUsages'.
+-- | Count the files on the node as used by one task fewer. Throws if the count
+-- cannot be changed, since then the scheduler has lost track of the files.
 decrementActiveFileUsages :: FileService -> Set VirtualFilePath -> WorkerAddr -> Process ()
-decrementActiveFileUsages service files addr =
-  checkUsagesChanged "give back used files" addr
-    =<< decrementActiveUsages (getFileManager service addr) files
-
-checkUsagesChanged :: String -> WorkerAddr -> Response -> Process ()
-checkUsagesChanged request addr response = case response of
-  ChangeActiveUsagesSuccess -> pure ()
-  _ -> Log.throwError $
-    "Failed to " <> request <> " on " <> show addr <> ": " <> show response
+decrementActiveFileUsages service files addr = do
+  response <- decrementActiveUsages (getFileManager service addr) files
+  case response of
+    ChangeActiveUsagesSuccess -> pure ()
+    _ -> Log.throwError $
+      "Failed to give back used files on " <> show addr <> ": " <> show response

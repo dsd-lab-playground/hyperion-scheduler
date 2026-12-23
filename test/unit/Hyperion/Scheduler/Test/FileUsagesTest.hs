@@ -20,7 +20,6 @@ import Hyperion.OsString              (fromString)
 import Hyperion.Scheduler.Config      (Config (..))
 import Hyperion.Scheduler.FilePath    (VirtualFilePath (..))
 import Hyperion.Scheduler.FileService (Response (..), decrementActiveFileUsages,
-                                       incrementActiveFileUsages,
                                        reserveFilesOnNode, withFileService)
 import Hyperion.Scheduler.RemoteUtil  (getJobNodes)
 import Hyperion.Scheduler.Types       (Node (address))
@@ -46,39 +45,31 @@ runTest = do
       , localStoragePath     = storage
       , reportInterval       = 60
       }
-    reserved = VirtualFilePath (storage </> fromString "reserved")
-    unknown  = VirtualFilePath (storage </> fromString "unknown")
-  (reservation, usedOnce, usedTwice, givenBackTooOften, usedUnknown) <- runJobLocal' $ do
+    file     = VirtualFilePath (storage </> fromString "file")
+    tooLarge = VirtualFilePath (storage </> fromString "too-large")
+  (used, refused, givenBack, givenBackTooOften) <- runJobLocal' $ do
     nodes <- getJobNodes config
     withFileService config nodes $ \service -> do
       let
         node = case nodes of
           [onlyNode] -> onlyNode.address
           _          -> error $ "expected one node: " <> show nodes
-        useAll files = try @_ @ErrorCall $
-          incrementActiveFileUsages service (Set.fromList files) node
-        use file = useAll [file]
-        giveBack file = try @_ @ErrorCall $
+        reserveInputs sizes = reserveFilesOnNode service (Map.fromList sizes) (Set.singleton file) node
+        giveBack = try @_ @ErrorCall $
           decrementActiveFileUsages service (Set.singleton file) node
       lift $ do
-        reservation <- reserveFilesOnNode service (Map.singleton reserved 10) node
-        usedOnce <- sequence [use reserved, giveBack reserved]
-        givenBackTooOften <- giveBack reserved
-        usedUnknown <- use unknown
-        -- The refused changes have left the count at zero.
-        usedTwice <- sequence [use reserved, use reserved, giveBack reserved, giveBack reserved]
-        usedBoth <- useAll [reserved, unknown]
-        givenBackAtEnd <- giveBack reserved
-        pure
-          ( reservation, usedOnce, usedTwice
-          , [givenBackTooOften, givenBackAtEnd], [usedUnknown, usedBoth] )
-  expect "a file is reserved" $ reservation == ReserveSuccess
-  expect "a file is used and given back" $ all succeeded usedOnce
-  expect "giving back a file that no task uses is an error" $
-    all (failedWith "Negative usage count") givenBackTooOften
-  expect "using a file that the node does not have is an error, also among others" $
-    all (failedWith "unknown file") usedUnknown
-  expect "a refused change leaves the count as it was" $ all succeeded usedTwice
+        used <- sequence [reserveInputs [(file, 10)], reserveInputs [(file, 10)]]
+        refused <- reserveInputs [(file, 10), (tooLarge, 2000)]
+        givenBack <- sequence [giveBack, giveBack]
+        givenBackTooOften <- giveBack
+        pure (used, refused, givenBack, givenBackTooOften)
+  expect "a file is reserved for two tasks" $ all (== ReserveSuccess) used
+  expect "a task whose files do not fit is refused" $ case refused of
+    ReserveLimitExceeded _ _ -> True
+    _                        -> False
+  expect "a file is given back as often as it was reserved as an input" $ all succeeded givenBack
+  expect "giving it back once more is an error: the refused task does not count" $
+    failedWith "Negative usage count" givenBackTooOften
   putStrLn "All file usage tests passed."
   where
     succeeded = either (const False) (const True)

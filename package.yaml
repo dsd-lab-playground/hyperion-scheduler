@@ -103,6 +103,7 @@ tests:
     - directory
     - distributed-process
     - distributed-process-async
+    - distributed-process-extras
     - exceptions
     - filepath
     - hyperion
