@@ -51,9 +51,8 @@ import Control.Concurrent.STM                      (STM, TQueue, TVar,
                                                     writeTQueue, writeTVar)
 import Control.Distributed.Process                 (ProcessId, SendPort,
                                                     getSelfNode, getSelfPid,
-                                                    kill, link, newChan,
-                                                    receiveChan, sendChan,
-                                                    spawnLocal, unlink)
+                                                    link, newChan, receiveChan,
+                                                    sendChan, unlink)
 import Control.Distributed.Process.Async           (AsyncResult (..),
                                                     asyncLinked, cancelWait,
                                                     task)
@@ -108,7 +107,8 @@ import Hyperion.Scheduler.FileService.FileSender   (FileSender,
 import Hyperion.Scheduler.FileService.FileSender   qualified as FileSender
 import Hyperion.Scheduler.FileService.RetryTimeout (RetryTimeoutPolicy (..))
 import Hyperion.Scheduler.FileService.RetryTimeout qualified as RetryTimeout
-import Hyperion.Scheduler.RemoteUtil               (withRemoteService)
+import Hyperion.Scheduler.RemoteUtil               (spawnForService,
+                                                    withRemoteService)
 import Hyperion.Scheduler.ReusableWorker           (ReusableWorker (..),
                                                     getNodeId,
                                                     runOnReusableWorker,
@@ -718,11 +718,12 @@ tryRemoveFile config fileStatesVar file = do
     Just (_, _, usageCount) | usageCount > 0 -> do
       Log.err $ "Trying to delete file that is being used: " <> show (usageCount, file)
       return RemoveError
+    -- FileCreated, FileFetched or FileFetchError
     Just _ -> do
       res <- removeFile config file `catch` \(e :: IOException) -> do
         Log.err $ "Failed to delete file: " <> show (file, e)
         return RemoveError
-      -- TODO: shall we always delete the file from map? Or shall we remember delete errors?
+      -- Also after a failure, when the file still takes up space: nobody asks again.
       liftIO $ atomically $ modifyTVar' fileStatesVar $ deleteFileState file
       return res
 
@@ -1224,24 +1225,23 @@ mainLoop config fileSenders startupPort = do
       acquire = liftIO $ atomically $ modifyTVar' countTVar succ
       release = liftIO $ atomically $ modifyTVar' countTVar pred
 
-    -- Process in separate thread. If that fails, the whole service ends: whoever
-    -- waits for the response would wait for ever, but is told of a lost service.
+    -- Process in separate thread.
     -- TODO: limit maxThreads.
     -- TODO set timeout to kill hanging requests?
-    processRequestAsync activeRequestCountVar responsePort getResponse = spawnLocal $
-      respond `catch` \(e :: SomeException) -> do
-        Log.err $ "NodeLocalFileManager: a request failed: " <> show e
-        kill selfPid $ "a request failed: " <> show e
-      where
-        respond = withActiveCounter activeRequestCountVar $ do
-          response <- getResponse
-          Log.info "Sending Response" (responsePort, response)
-          sendChan responsePort response
+    processRequestAsync activeRequestCountVar responsePort getResponse = spawnForService selfPid $
+      withActiveCounter activeRequestCountVar $ do
+        response <- getResponse
+        Log.info "Sending Response" (responsePort, response)
+        sendChan responsePort response
 
 
     processRequest :: ReusableWorker -> StatelessHandler () Request
     processRequest localWorker request s = do
-      Log.info "Received Request" request
+      case request of
+        -- There can be thousands of names, the same for all nodes. Writing them out here
+        -- would hold up the next requests, so the file service does it, once.
+        Delete filePaths _ -> Log.info "Received Request: Delete, number of files" (length filePaths)
+        _                  -> Log.info "Received Request" request
       _ <- case request of
         Fetch filePaths workers responsePort ->
           processRequestAsync activeFetchRequestCountVar responsePort $

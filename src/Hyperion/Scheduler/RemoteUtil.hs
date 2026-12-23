@@ -33,8 +33,8 @@ import Control.Exception                   (BlockedIndefinitelyOnMVar (..),
                                             Exception, SomeException,
                                             fromException, handle, throwTo)
 import Control.Monad                       (when)
-import Control.Monad.Catch                 (bracket, finally, mask, onException,
-                                            throwM, try)
+import Control.Monad.Catch                 (bracket, catch, finally, mask,
+                                            onException, throwM, try)
 import Control.Monad.IO.Class              (liftIO)
 import Control.Monad.Reader                (ask, asks, runReaderT)
 import Control.Monad.Trans                 (lift)
@@ -261,6 +261,13 @@ withRemoteServiceWithin startLimit name runOnWorker mkService askToStop use =
         let lost = MkRemoteServiceLost name $ "ended: " <> show result
         Log.err lost
         liftIO $ throwTo user lost
+
+-- | Do a part of a service's work, such as answering a request, in a process of
+-- its own. If that fails, the service ends: whoever waits for the answer would
+-- wait for ever, but 'withRemoteService' tells of a lost service.
+spawnForService :: ProcessId -> Process () -> Process ProcessId
+spawnForService servicePid work = spawnLocal $
+  work `catch` \(e :: SomeException) -> kill servicePid $ "a part of its work failed: " <> show e
 
 -- | Kill the local process, and wait until it has ended.
 killAndWait :: ProcessId -> Process ()

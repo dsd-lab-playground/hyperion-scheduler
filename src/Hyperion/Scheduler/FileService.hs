@@ -129,6 +129,8 @@ deleteFilesFromAllNodes :: FileService -> [VirtualFilePath] -> Process (Map Work
 deleteFilesFromAllNodes service files = do
   unless (null globalFiles) $
     Log.err $ "FileService: deleteFilesFromAllNodes: expected node-local file, but got global: " <> show globalFiles
+  unless (null localFiles) $
+    Log.info "Deleting files from all nodes" localFiles
   mapConcurrently (`deleteFiles` localFiles) managers
   where
     (localFiles, globalFiles) = partition (isNodeLocal service.config) files

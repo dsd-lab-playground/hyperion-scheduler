@@ -27,7 +27,8 @@ import Hyperion                          (Job, JobEnv (..), WorkerAddr, cAp,
 import Hyperion.Job                      (runJobLocal')
 import Hyperion.Scheduler.RemoteUtil     (RemoteService (..),
                                           RemoteServiceLost (..),
-                                          startRemoteService, stopRemoteService,
+                                          spawnForService, startRemoteService,
+                                          stopRemoteService,
                                           withRemoteServiceWithin)
 import System.Timeout                    (timeout)
 
@@ -53,6 +54,16 @@ failingService :: SendPort ProcessId -> Process ()
 failingService startupPort = do
   shortService startupPort
   liftIO $ throwIO $ ErrorCall "the service failed"
+
+-- | A service that fails in a part of its work that has a process of its own.
+partlyFailingService :: SendPort ProcessId -> Process ()
+partlyFailingService startupPort = do
+  servicePid <- getSelfPid
+  sendChan startupPort servicePid
+  _ <- spawnForService servicePid $ liftIO $ do
+    threadDelay 100_000
+    throwIO $ ErrorCall "a request failed"
+  Process.expect
 
 -- | A service that fails before it has started.
 stillbornService :: SendPort ProcessId -> Process ()
@@ -101,6 +112,7 @@ runTest = do
     patient startupPort   = static patientService `cAp` cPure startupPort
     short startupPort     = static shortService `cAp` cPure startupPort
     failing startupPort   = static failingService `cAp` cPure startupPort
+    partlyFailing startupPort = static partlyFailingService `cAp` cPure startupPort
     stillborn startupPort = static stillbornService `cAp` cPure startupPort
     silent startupPort    = static silentService `cAp` cPure startupPort
     stubborn startupPort  = static stubbornService `cAp` cPure startupPort
@@ -112,7 +124,8 @@ runTest = do
     ended <- hasEnded pid
     failedUse <- try @_ @ErrorCall $ runWithService patient $ \_ ->
       liftIO $ throwIO $ ErrorCall "the use failed"
-    lost <- mapM (\service -> try $ runWithService service useForLong) [short, failing, stillborn, silent]
+    lost <- mapM (\service -> try $ runWithService service useForLong)
+      [short, failing, partlyFailing, stillborn, silent]
     -- An exception thrown to this thread late would end this wait.
     liftIO $ threadDelay 200_000
     launcherEnded <- endsAfterInterruptedStop stubborn
@@ -122,8 +135,8 @@ runTest = do
     Just (ended, failedUse, lost, launcherEnded) -> do
       expect "the service has ended after its use" ended
       expect "an exception of the use is rethrown" $ isLeft failedUse
-      expect "a service that ends, fails or does not start during its use is an error" $
-        map lostReason lost == ["ended", "ended", "did not start", "did not start"]
+      expect "a service that ends, fails (also in a part of its work) or does not start is an error" $
+        map lostReason lost == ["ended", "ended", "ended", "did not start", "did not start"]
       expect "what launched a service ends also if the stop is interrupted" launcherEnded
       putStrLn "All remote service tests passed."
   where
