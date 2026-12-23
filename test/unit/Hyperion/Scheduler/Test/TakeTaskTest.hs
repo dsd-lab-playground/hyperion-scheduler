@@ -23,7 +23,7 @@ runTest = do
   queue <- TPrioQueue.new id
   changes <- newChangeNotifierIO
   lock <- mkExclusiveLock
-  mapM_ (TPrioQueue.write queue) [3, 2, 1 :: Int]
+  atomically $ mapM_ (TPrioQueue.write queue) [3, 2, 1 :: Int]
   nodeA <- newIORef False
   nodeB <- newIORef False
   let

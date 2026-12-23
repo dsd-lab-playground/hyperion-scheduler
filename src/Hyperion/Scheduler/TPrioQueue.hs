@@ -5,8 +5,8 @@
 
 module Hyperion.Scheduler.TPrioQueue where
 
-import Control.Concurrent.STM (STM, TVar, atomically, check, modifyTVar,
-                               newTVarIO, readTVar, writeTVar)
+import Control.Concurrent.STM (STM, TVar, check, modifyTVar, newTVarIO,
+                               readTVar, writeTVar)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Data.PQueue.Prio.Max   qualified as MaxQueue
 import Prelude                hiding (read)
@@ -25,9 +25,9 @@ new prio = liftIO $ do
   pure (MkTPrioQueue qVar prio)
 
 -- | Add an element to the TPrioQueue.
-write :: (MonadIO m, Ord k) => TPrioQueue k a -> a -> m ()
+write :: Ord k => TPrioQueue k a -> a -> STM ()
 write (MkTPrioQueue qVar prio) x =
-  liftIO $ atomically $ modifyTVar qVar (MaxQueue.insert (prio x) x)
+  modifyTVar qVar (MaxQueue.insert (prio x) x)
 
 -- | Read the first element of a TPrioQueue and remove it from the
 -- queue. Blocks if the queue is empty. Modeled on 'readTQueue'

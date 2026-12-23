@@ -10,18 +10,20 @@ import Control.Monad.IO.Class                      (MonadIO, liftIO)
 import Data.IORef                                  (IORef, readIORef,
                                                     writeIORef)
 import Hyperion.Scheduler.RunTasks.TChangeNotifier (TChangeNotifier,
+                                                    notifyChange,
                                                     notifyChangeM)
 import Hyperion.Scheduler.TPrioQueue               (TPrioQueue)
 import Hyperion.Scheduler.TPrioQueue               qualified as TPrioQueue
 
 -- | Takes the first task of the queue, if the node has room for it: if it 'fits'
 -- and then 'reserveFiles', a request to the node's file manager, succeeds.
--- Otherwise the queue is as it was, and the result is its first task, if any.
+-- Otherwise the task stays in the queue, and the result is the task that it could
+-- not take, 'Nothing' if the queue is empty.
 --
 -- The request can take long on a busy node, so the other nodes do not wait for
 -- it: the task is out of the queue and the lock is free. They may take the tasks
 -- behind it meanwhile, or fail to, so a task that is put back is announced as
--- a change of the queue.
+-- a change of the queue, in the same transaction.
 --
 -- A node whose last request was refused keeps the lock during the next one. If
 -- that is refused too, no other node has seen the queue without the task, so there
@@ -41,9 +43,7 @@ takeTask queue changes lock lastRefusedVar fits reserveFiles = do
   lastRefused <- liftIO $ readIORef lastRefusedVar
   if lastRefused
     then withLock lock $ removeFirst >>= reserveOr putBack
-    else withLock lock removeFirst >>= reserveOr (\task -> do
-      withLock lock $ putBack task
-      notifyChangeM changes)
+    else withLock lock removeFirst >>= reserveOr (withLock lock . putBackAndNotify)
   where
     removeFirst = liftIO $ atomically $ do
       first <- TPrioQueue.tryPeek queue
@@ -51,7 +51,11 @@ takeTask queue changes lock lastRefusedVar fits reserveFiles = do
         Just task | fits task -> Right <$> TPrioQueue.read queue
         _                     -> pure $ Left first
 
-    putBack = TPrioQueue.write queue
+    putBack = liftIO . atomically . TPrioQueue.write queue
+
+    putBackAndNotify task = liftIO $ atomically $ do
+      TPrioQueue.write queue task
+      notifyChange changes
 
     reserveOr :: (a -> m ()) -> Either (Maybe a) a -> m (Either (Maybe a) a)
     reserveOr _ (Left first) = pure $ Left first

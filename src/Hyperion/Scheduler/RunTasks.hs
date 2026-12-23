@@ -507,7 +507,7 @@ monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finished
             filesToCleanup = taskFilesToCleanup config finishedTask
             (cleanupDepCounts', pathsToCleanup) = runWriter $
               decrementCleanupCounts filesToCleanup cleanupDepCounts
-          withLock taskQueueLock $ mapM_ (TPrioQueue.write taskQueue) newTasks
+          withLock taskQueueLock $ liftIO $ atomically $ mapM_ (TPrioQueue.write taskQueue) newTasks
           writeQueue cleanupQueue $ Just pathsToCleanup
           notifyChangeM taskQueueNotifier
           lastReportTime' <- reportIfAfterInterval lastReportTime progressMap'
@@ -601,7 +601,7 @@ runTaskMap config deadline taskMap = do
       --   that should trigger retrying in `blockUntilNewTask`!
       -- Currently, it's called when:
       -- 1. We add tasks to the queue (`TPrioQueue.write` in `monitorProgressAndDeps`)
-      -- 2. We take a task from the queue (`TPrioQueue.read` in `dequeueTask`)
+      -- 2. We take a task from the queue, or put it back (`takeTask`)
       -- 3. We finish task in `remoteRunAndUpdateNodeStatus`
       --   (i.e. available memory, CPUs and disk space are updated)
       -- 4. We delete files that are no longer needed (`recordSettled` in `cleanupLoop`)
@@ -609,7 +609,8 @@ runTaskMap config deadline taskMap = do
       taskQueueNotifier <- liftIO newChangeNotifierIO
       stallDetector <- liftIO $ newStallDetector taskQueueNotifier (Map.keys initialAllocs)
       taskQueue <- TPrioQueue.new getTaskPriority
-      -- A lock to ensure that `dequeueTask` is atomic.
+      -- Held to change the queue. A node whose last request for disk space was
+      -- refused also holds it during the next one (see `takeTask`).
       taskQueueLock <- liftIO mkExclusiveLock
       -- Will be updated with actual file sizes as they are created.
       fileSizeMapVar <- liftIO $ newShared fileSizeEstimates
@@ -619,7 +620,7 @@ runTaskMap config deadline taskMap = do
       cleanupQueue <- newQueue
       -- NB: here we don't need taskQueueNotifier and taskQueueLock,
       -- since no one is accessing taskQueue yet.
-      mapM_ (TPrioQueue.write taskQueue) moreIndependentTasks
+      liftIO $ atomically $ mapM_ (TPrioQueue.write taskQueue) moreIndependentTasks
       nodeLoopMap
         :: Map Node
              (Shared IO NodeStatus, Async ())

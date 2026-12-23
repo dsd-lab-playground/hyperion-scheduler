@@ -233,7 +233,7 @@ fileSenderMainLoop config startupPort = do
     processRequest :: StatelessHandler () Request
     processRequest request s = do
       Log.info "Received request" request
-      TPrioQueue.write requestQueue request
+      liftIO $ atomically $ TPrioQueue.write requestQueue request
       continue_ s
 
     onShutdown _ reason = do

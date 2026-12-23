@@ -1168,7 +1168,7 @@ downloadLoop config (FileSenders senderMap) queue = do
         let
           description = "Fetch " <> show clusterFilePath
           (nodeQueue, _) = nodeLoopMap ! node
-        TPrioQueue.write nodeQueue (timeStamp, description, filePath, workerPool, resVar)
+        liftIO $ atomically $ TPrioQueue.write nodeQueue (timeStamp, description, filePath, workerPool, resVar)
 
 -- | NodeLocalFileManager main loop, runs on worker node, listens to requests and processes them asynchronously
 mainLoop :: NodeLocalFileManagerConfig -> FileSenders -> SendPort StartupResponse -> Process ()
