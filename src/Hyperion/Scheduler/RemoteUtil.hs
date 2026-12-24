@@ -48,7 +48,7 @@ import Hyperion                            (Dict (..), Job, JobEnv (..),
                                             Serializable, Static, cAp,
                                             closureDict)
 import Hyperion.CallClosure                (call')
-import Hyperion.Job                        (timeForJobWorkerToConnect)
+import Hyperion.Config                     (timeForJobWorkerToConnect)
 import Hyperion.Log                        qualified as Log
 import Hyperion.Scheduler.Config           (Config (..))
 import Hyperion.Scheduler.Types            (Node (..))

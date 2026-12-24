@@ -38,7 +38,7 @@ import Hyperion.Scheduler.Test.Config          qualified as TestConfig
 import Hyperion.Scheduler.Test.LinearTransform (CyclicShiftProblem (..),
                                                 linearTransformJob)
 import Hyperion.Slurm                          (SbatchOptions (..),
-                                                sBatchOptionsParser)
+                                                sbatchOptionsParser)
 import Options.Applicative                     (Parser, ParserInfo, auto,
                                                 execParser, fullDesc, help,
                                                 helper, info, long, metavar,
@@ -114,7 +114,7 @@ data MasterOptions = MasterOptions
 masterOptsParser :: Parser MasterOptions
 masterOptsParser = do
   problem <- problemOptsParser
-  sbatchOptions <- sBatchOptionsParser
+  sbatchOptions <- sbatchOptionsParser
   pure MasterOptions{..}
 
 -- * Local runs

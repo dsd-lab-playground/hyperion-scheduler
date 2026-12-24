@@ -25,6 +25,7 @@ import Hyperion.Scheduler.Config qualified as Scheduler
 import Hyperion.Scheduler.Types  (FileSize)
 import Hyperion.Slurm            (SbatchOptions (..))
 import Hyperion.Slurm            qualified as Slurm
+import Hyperion.Util             (Attempts (..), ConnectionAttempts (..))
 import System.Environment        (getEnv)
 
 -- * Sites
@@ -60,8 +61,8 @@ parseSite s = case [site | site <- allSites, siteName site == s] of
 hyperionStaticConfig :: Site -> HyperionStaticConfig
 hyperionStaticConfig = \case
   Expanse -> defaultHyperionStaticConfig
-    { hostNameStrategy           = GetHostEntriesExternal
-    , nodeLauncherTimeoutRetries = Just (10, 5)
+    { hostNameStrategy       = GetHostEntriesExternal
+    , nodeLauncherConnection = MkConnectionAttempts { timeout = 10, attempts = AtMost 5 }
     }
 
 -- | Default base directory, used when @--base-dir@ is not given.
