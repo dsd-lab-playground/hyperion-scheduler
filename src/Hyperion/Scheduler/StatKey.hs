@@ -192,6 +192,12 @@ unitSummary = encodeSummary ()
 decodeSummary :: FromJSON s => EncodedSummary -> Maybe s
 decodeSummary (MkEncodedSummary value) = Aeson.parseMaybe Aeson.parseJSON value
 
+-- | The resident set of a worker whose task has next to no data. It was measured to be up
+-- to 0.44 GB. A model that includes it needs a 'runtimeEstimate' too: the default one would
+-- count it as work.
+workerBaseMemory :: MemorySize
+workerBaseMemory = 512 * 1024 * 1024
+
 -- | A stat key is the identity under which a task's resource usage is
 -- recorded. The estimates are a model of the stat key and of an
 -- 'InputSummary', a reduced view of the task's input files.
@@ -210,9 +216,9 @@ class (Typeable a, ToJSON a, FromJSON a, IsSummary (InputSummary a))
 
   -- | Estimated memory in bytes: the resident set of the whole worker process
   -- while this task runs, not only what the task allocates. Each concurrent
-  -- task is its own worker, so include the executable's own footprint (tens
-  -- of megabytes); statistics measure the same thing, and a model without it
-  -- is reported as under-predicting.
+  -- task is its own worker, so include what the worker needs without any data
+  -- (such as 'workerBaseMemory'); statistics measure the same thing, and a model
+  -- without it is reported as under-predicting.
   memoryEstimate :: a -> InputSummary a -> MemorySize
 
   -- | Estimated runtime in seconds, as a function of 'NumCPUs'.
