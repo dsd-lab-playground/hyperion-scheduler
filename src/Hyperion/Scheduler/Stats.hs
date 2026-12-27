@@ -98,10 +98,6 @@ import System.File.OsPath             (readFile)
 (^) :: Num a => a -> Int -> a
 (^) = (Prelude.^)
 
--- Every type that a file of records or statistics is made of has 'ToJSON' by way
--- of 'Generically'. It writes the text directly, where an instance derived with
--- 'DeriveAnyClass' first builds an 'Aeson.Value' of all of it.
-
 -- | A record of task and information about when and how it ran
 data TaskRecord a = MkTaskRecord
   { task                :: a
@@ -139,6 +135,9 @@ data TaskRecord a = MkTaskRecord
     -- if no output file has a file stat key.
   }
   deriving (Eq, Ord, Show, Generic, FromJSON, Functor)
+  -- By way of 'Generically', because it contains stat keys: only then is their
+  -- text copied into the file, see 'JsonText'. The same holds for
+  -- 'TaskAndFileStats'. For a type without a key it saves little.
   deriving ToJSON via Generically (TaskRecord a)
 
 -- | What the scheduler predicted for a task, recorded next to what the task
@@ -152,9 +151,7 @@ data ScheduledEstimates = MkScheduledEstimates
   , runtime :: Estimate NominalDiffTime
     -- ^ At the 'NumCPUs' the task was given, so it pairs with
     -- 'taskTimeOnWorker'.
-  }
-  deriving (Eq, Ord, Show, Generic, FromJSON)
-  deriving ToJSON via Generically ScheduledEstimates
+  } deriving (Eq, Ord, Show, Generic, ToJSON, FromJSON)
 
 -- | The sizes of a task's output files with one file stat key. The two are kept
 -- together because the keys take most of the space in a file of records: a task
@@ -164,9 +161,7 @@ data OutputFileSizes = MkOutputFileSizes
     -- ^ Of each of the files: those that share a key are estimated alike.
   , measured  :: [FileSize]
     -- ^ Of those files whose size could be measured.
-  }
-  deriving (Eq, Ord, Show, Generic, FromJSON)
-  deriving ToJSON via Generically OutputFileSizes
+  } deriving (Eq, Ord, Show, Generic, ToJSON, FromJSON)
 
 -- | The estimates a task was scheduled on, as of the given CPU allocation,
 -- from its final estimation. The runtime is evaluated from the very curve the
