@@ -28,8 +28,9 @@ import Hyperion                              (WorkerAddr (..))
 import Hyperion.OsPath                       (OsPath)
 import Hyperion.OsString                     (fromString)
 import Hyperion.Scheduler.FilePath           (VirtualFilePath (..))
+import Hyperion.Scheduler.JsonText           (toJsonText)
 import Hyperion.Scheduler.PathResolver       (PathResolver (..))
-import Hyperion.Scheduler.StatKey            (EncodedSummary (..),
+import Hyperion.Scheduler.StatKey            (EncodedSummary,
                                               FileStatKey (..),
                                               FromInputFiles (..),
                                               InputFile (..),
@@ -146,8 +147,8 @@ expect label cond = do
 testStockSummaries :: IO ()
 testStockSummaries = do
   let
-    keyA = MkFileStatKey (Aeson.String "a")
-    keyB = MkFileStatKey (Aeson.String "b")
+    keyA = MkFileStatKey (toJsonText (Aeson.String "a"))
+    keyB = MkFileStatKey (toJsonText (Aeson.String "b"))
     files =
       [ MkInputFile { fileStatKey = Nothing, size = 30 }
       , MkInputFile { fileStatKey = Just keyB, size = 10 }
@@ -198,7 +199,7 @@ testEstimate = do
     memoryAt (encodeSummary (MkTotalInputFileSize 5))
       == Just (EstimatedByTask 10)
   expect "the model rejects a summary that does not decode" $
-    memoryAt (MkEncodedSummary (Aeson.String "garbage")) == Nothing
+    memoryAt (encodeSummary (Aeson.String "garbage")) == Nothing
   expect "the output model evaluates another summary" $
     (Map.lookup (VirtualFilePath sumPath) shape.outputModels
       >>= modelAt (encodeSummary (MkMaxInputFileSize 4)))

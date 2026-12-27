@@ -10,6 +10,7 @@ import Hyperion.Scheduler.Test.EstimateTest         qualified as EstimateTest
 import Hyperion.Scheduler.Test.FileCopiesTest       qualified as FileCopiesTest
 import Hyperion.Scheduler.Test.FileUsagesTest       qualified as FileUsagesTest
 import Hyperion.Scheduler.Test.InputSummaryTest     qualified as InputSummaryTest
+import Hyperion.Scheduler.Test.JsonTextTest         qualified as JsonTextTest
 import Hyperion.Scheduler.Test.LocalProcessesTest   qualified as LocalProcessesTest
 import Hyperion.Scheduler.Test.RemoteServiceTest    qualified as RemoteServiceTest
 import Hyperion.Scheduler.Test.RunUntilTest         qualified as RunUntilTest
@@ -33,6 +34,7 @@ main = do
   TaskPriorityTest.runTest
   EstimateTest.runTest
   InputSummaryTest.runTest
+  JsonTextTest.runTest
   TaskFilesTest.runTest
   ComputeValueTest.runTest
   WriteFileAtomicTest.runTest

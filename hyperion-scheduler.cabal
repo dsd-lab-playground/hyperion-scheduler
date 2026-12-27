@@ -24,6 +24,7 @@ library
       Hyperion.Scheduler.FileService.FileStream
       Hyperion.Scheduler.FileService.NodeLocalFileManager
       Hyperion.Scheduler.FileService.RetryTimeout
+      Hyperion.Scheduler.JsonText
       Hyperion.Scheduler.NodeSupervisor
       Hyperion.Scheduler.PathResolver
       Hyperion.Scheduler.PathResolver.StorageStrategy
@@ -150,6 +151,7 @@ test-suite hyperion-scheduler-unit-test
       Hyperion.Scheduler.Test.FileCopiesTest
       Hyperion.Scheduler.Test.FileUsagesTest
       Hyperion.Scheduler.Test.InputSummaryTest
+      Hyperion.Scheduler.Test.JsonTextTest
       Hyperion.Scheduler.Test.LocalProcessesTest
       Hyperion.Scheduler.Test.RemoteServiceTest
       Hyperion.Scheduler.Test.RunUntilTest

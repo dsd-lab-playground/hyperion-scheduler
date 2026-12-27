@@ -20,7 +20,7 @@
 module Hyperion.Scheduler.StatKey where
 
 import Control.DeepSeq                 (NFData)
-import Control.Monad                   (guard)
+import Control.Monad                   (guard, (<=<))
 import Data.Aeson                      (FromJSON, FromJSONKey, ToJSON (..),
                                         ToJSONKey, (.:), (.=))
 import Data.Aeson                      qualified as Aeson
@@ -32,13 +32,15 @@ import Data.Typeable                   (Typeable)
 import Data.Void                       (Void, absurd)
 import GHC.Generics                    (Generic)
 import Hyperion.Scheduler.FilePath     (VirtualFilePath (..))
+import Hyperion.Scheduler.JsonText     (JsonText, parseJsonText, toJsonText)
 import Hyperion.Scheduler.PathResolver (PathResolver (..))
 import Hyperion.Scheduler.Types        (Estimate (..), FileSize, MemorySize,
                                         NumCPUs, defaultRuntimeEstimate,
                                         schedulingEstimate)
 import Hyperion.Scheduler.Util         (qualifiedTypeRepText)
 
-newtype StatKey = MkStatKey Aeson.Value
+-- | Container for a stat key, see 'IsStatKey'.
+newtype StatKey = MkStatKey JsonText
   deriving stock (Eq, Ord, Show)
   deriving newtype (ToJSON, FromJSON, NFData)
   deriving anyclass (ToJSONKey, FromJSONKey)
@@ -175,13 +177,13 @@ instance IsSummary KeyedInputFileSizes where
     sizesDistance xs ys
 
 -- | A summary, serialized like a 'StatKey'.
-newtype EncodedSummary = MkEncodedSummary Aeson.Value
+newtype EncodedSummary = MkEncodedSummary JsonText
   deriving stock (Eq, Ord, Show)
   deriving newtype (ToJSON, FromJSON, NFData)
   deriving anyclass (ToJSONKey, FromJSONKey)
 
 encodeSummary :: ToJSON s => s -> EncodedSummary
-encodeSummary = MkEncodedSummary . toJSON
+encodeSummary = MkEncodedSummary . toJsonText
 
 -- | The summary of estimates that ignore the inputs.
 unitSummary :: EncodedSummary
@@ -190,7 +192,7 @@ unitSummary = encodeSummary ()
 -- | 'Nothing' if the value does not parse, e.g. after the summary type
 -- changed.
 decodeSummary :: FromJSON s => EncodedSummary -> Maybe s
-decodeSummary (MkEncodedSummary value) = Aeson.parseMaybe Aeson.parseJSON value
+decodeSummary (MkEncodedSummary text) = parseJsonText text
 
 -- | The resident set of a worker whose task has next to no data. It was measured to be up
 -- to 0.44 GB. A model that includes it needs a 'runtimeEstimate' too: the default one would
@@ -289,7 +291,7 @@ encodeStatKey = MkStatKey . encodeTagged (statKeyTypeName @a)
 -- | Inverse of 'encodeStatKey'. Returns 'Nothing' if the tag names a different
 -- type, or the payload does not parse.
 decodeStatKey :: forall a . IsStatKey a => StatKey -> Maybe a
-decodeStatKey (MkStatKey value) = decodeTagged (statKeyTypeName @a) value
+decodeStatKey (MkStatKey text) = decodeTagged (statKeyTypeName @a) text
 
 -- | 'encodeStatKey' for file stat keys.
 encodeFileStatKey :: forall a . IsFileStatKey a => a -> FileStatKey
@@ -298,22 +300,24 @@ encodeFileStatKey = MkFileStatKey . encodeTagged (fileStatKeyTypeName @a)
 -- | 'decodeStatKey' for file stat keys.
 decodeFileStatKey
   :: forall a . (IsFileStatKey a, FromJSON a) => FileStatKey -> Maybe a
-decodeFileStatKey (MkFileStatKey value) =
-  decodeTagged (fileStatKeyTypeName @a) value
+decodeFileStatKey (MkFileStatKey text) =
+  decodeTagged (fileStatKeyTypeName @a) text
 
 -- | A value with its type tag.
-encodeTagged :: ToJSON a => Text -> a -> Aeson.Value
-encodeTagged tag key = Aeson.object ["type" .= tag, "key" .= key]
+encodeTagged :: ToJSON a => Text -> a -> JsonText
+encodeTagged tag key = toJsonText $ Aeson.object ["type" .= tag, "key" .= key]
 
 -- | Inverse of 'encodeTagged', 'Nothing' for another tag.
-decodeTagged :: FromJSON a => Text -> Aeson.Value -> Maybe a
-decodeTagged tag = Aeson.parseMaybe $ Aeson.withObject "tagged key" $ \o -> do
-  tag' <- o .: "type"
-  guard (tag' == tag)
-  o .: "key"
+decodeTagged :: FromJSON a => Text -> JsonText -> Maybe a
+decodeTagged tag = Aeson.parseMaybe parseTagged <=< parseJsonText
+  where
+    parseTagged = Aeson.withObject "tagged key" $ \o -> do
+      tag' <- o .: "type"
+      guard (tag' == tag)
+      o .: "key"
 
 -- | Container for a file stat key.
-newtype FileStatKey = MkFileStatKey Aeson.Value
+newtype FileStatKey = MkFileStatKey JsonText
   deriving newtype (Eq, Ord, Show, ToJSON, FromJSON, NFData)
   deriving anyclass (ToJSONKey, FromJSONKey)
 

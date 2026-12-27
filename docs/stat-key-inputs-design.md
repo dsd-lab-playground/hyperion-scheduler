@@ -189,7 +189,7 @@ a map cannot skip this step.
 
 ### 2.4 What is recorded
 
-Summaries are stored encoded, like stat keys (`EncodedSummary`). A
+Summaries are stored as JSON text, like stat keys (`EncodedSummary`). A
 `TaskRecord` has `taskInputSummary` and `taskProducerSummary`. Both are
 computed from the sizes the input files had when the task ran, so observations
 use real sizes, not planning estimates.
