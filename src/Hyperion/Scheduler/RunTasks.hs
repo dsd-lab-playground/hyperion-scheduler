@@ -22,10 +22,10 @@ import Control.DeepSeq                              (force)
 import Control.Distributed.Process                  (ProcessId, getSelfPid)
 import Control.Exception                            (ErrorCall, evaluate)
 import Control.Monad                                (foldM, forM_, forever,
-                                                     unless)
+                                                     unless, when)
 import Control.Monad.Catch                          (Handler (..), catch,
-                                                     catches, finally,
-                                                     onException, throwM)
+                                                     catches, onException,
+                                                     throwM)
 import Control.Monad.IO.Class                       (liftIO)
 import Control.Monad.Reader                         (lift)
 import Control.Monad.Writer                         (Writer, runWriter, tell)
@@ -448,6 +448,16 @@ cleanupLoop config fileService stallDetector cleanupQueue = lift go where
     unless shouldExit go
 
 
+-- | Wait until the run can no longer go on, and fail with the task it stopped at.
+failOnStall :: IsTask a => Config -> StallDetector Node a -> Job ()
+failOnStall config stallDetector = do
+  task <- liftIO $ atomically $ waitForStall stallDetector
+  Log.throwError $
+    "All nodes are stalling: no tasks are running and the next task cannot be taken \
+    \from the queue (tag, outputs, minThreads, node-local files): " <>
+    show ( taskTag task, taskOutputPaths task, taskMinThreads InProgressRun task
+         , taskFilesToCleanup config task )
+
 -- | Continually read tasks from 'finishedTaskQueue' and update the
 -- ProgressMap and TaskGraph, returning when all tasks are
 -- completed. Report progress whenever an update comes in, provided it
@@ -464,29 +474,17 @@ monitorProgressAndDeps
   -> TaskGraph a
   -> CleanupDependenciesMap
   -> CleanupQueue
-  -> StallDetector Node a
   -> Map Node (Shared IO NodeStatus)
   -> ProgressMap
   -> Job ()
-monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finishedTaskQueue taskGraph initCleanupDepCounts cleanupQueue stallDetector nodeStatusMap initProgressMap = do
+monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finishedTaskQueue taskGraph initCleanupDepCounts cleanupQueue nodeStatusMap initProgressMap = do
   Log.info "Building" (catMaybes (Map.keys initProgressMap))
   report initProgressMap
   start <- liftIO getCurrentTime
 
-  stallMonitor <- spawnLinkedLocalJob $ do
-    task <- liftIO $ atomically $ waitForStall stallDetector
-    _ <- Log.throwError $
-      "All nodes are stalling: no tasks are running and the next task cannot be taken \
-      \from the queue (tag, outputs, minThreads, node-local files): " <>
-      show ( taskTag task, taskOutputPaths task, taskMinThreads InProgressRun task
-           , taskFilesToCleanup config task )
-    return ()
-
   let initDepCounts = TaskGraph.dependencyCounts taskGraph
   -- TODO initialize initCleanupDepCounts here instead of passing it
   go start initDepCounts initCleanupDepCounts initProgressMap
-
-  lift $ endLinkedLocalJobs [stallMonitor]
 
   finish <- liftIO getCurrentTime
   Log.event "Finished"
@@ -677,28 +675,31 @@ runTaskMap config deadline taskMap = do
       let
         nodeStatusMap  = fmap fst nodeLoopMap
 
-      cleanup <- spawnLinkedLocalJob $ cleanupLoop config fileService stallDetector cleanupQueue
+      cleanupProcess <- spawnLinkedLocalJob $ cleanupLoop config fileService stallDetector cleanupQueue
+      stallMonitor <- spawnLinkedLocalJob $ failOnStall config stallDetector
 
       let
-        -- At the deadline, or in a failed run, this also ends the running tasks: they are linked to their node loop.
-        endNodeLoops = lift $ endLinkedLocalJobs $ map snd $ Map.elems nodeLoopMap
+        nodeLoops = map snd $ Map.elems nodeLoopMap
+        endAll = lift $ endLinkedLocalJobs $ cleanupProcess : stallMonitor : nodeLoops
 
-      -- The node loops end before the services that they use, also in a failed run.
-      finished <- flip onException (lift $ endLinkedLocalJobs [cleanup]) $
-        flip finally endNodeLoops $ finishesBefore deadline $ monitorProgressAndDeps
-        config
-        taskQueue
-        taskQueueNotifier
-        taskQueueLock
-        finishedTaskQueue
-        taskGraph
-        cleanupDependencies
-        cleanupQueue
-        stallDetector
-        nodeStatusMap
-        (ProgressMap.fromTasksTodo (TaskGraph.keys taskGraph))
-      -- The cleanup loop exits only after all tasks finish.
-      lift $ if finished then waitUntilEnded cleanup else endLinkedLocalJobs [cleanup]
+      -- All processes end before the services that they use, also in a failed run.
+      finished <- flip onException endAll $ do
+        finished <- finishesBefore deadline $ monitorProgressAndDeps
+          config
+          taskQueue
+          taskQueueNotifier
+          taskQueueLock
+          finishedTaskQueue
+          taskGraph
+          cleanupDependencies
+          cleanupQueue
+          nodeStatusMap
+          (ProgressMap.fromTasksTodo (TaskGraph.keys taskGraph))
+        -- The cleanup loop exits only after all tasks finish.
+        when finished $ lift $ waitUntilEnded cleanupProcess
+        -- At the deadline, this also ends the running tasks: they are linked to their node loop.
+        endAll
+        pure finished
       records <- flushQueue taskRecordQueue
       reportAfterRun records
       -- The deadline can come after the last task finished.
