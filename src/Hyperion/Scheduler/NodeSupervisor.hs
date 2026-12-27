@@ -82,9 +82,10 @@ import Hyperion.Util                 (myExecutable, tryLogException)
 import Hyperion.WorkerCommand        (WorkerArguments (..),
                                       hyperionWorkerCommand)
 import System.CPUTime                (getCPUTime)
+import System.Environment            (getEnvironment)
 import System.Exit                   (ExitCode (..))
-import System.Process                (createProcess, proc, terminateProcess,
-                                      waitForProcess)
+import System.Process                (CreateProcess (..), createProcess, proc,
+                                      terminateProcess, waitForProcess)
 
 -- | The master's handle on a node's supervisor.
 newtype NodeSupervisor = NodeSupervisor ProcessId
@@ -396,6 +397,17 @@ instance Static (Binary (SendPort (SendPort TaskRequest))) where
 data WorkerExited = WorkerExited ServiceId ExitCode
   deriving (Show, Exception)
 
+-- | The environment with OpenBLAS limited to one thread. A program linked with
+-- OpenBLAS otherwise starts a thread for each core of the node (up to 64) as soon
+-- as it is loaded, also if it never computes with it, and these threads keep
+-- cores busy for a while before they sleep. On a full Expanse node this cost
+-- 0.4 s of CPU time for each process, and a task gets a new process each.
+oneOpenBlasThread :: [(String, String)] -> [(String, String)]
+oneOpenBlasThread environment =
+  (variable, "1") : filter ((/= variable) . fst) environment
+  where
+    variable = "OPENBLAS_NUM_THREADS"
+
 -- | Launches workers on this node. The 'IORef' holds the worker that is not
 -- ready yet: if its process exits, the launch fails at once instead of
 -- waiting for a timeout. A worker that dies later is noticed by the slot's
@@ -408,8 +420,10 @@ slotLauncher workerCommand slotLogFile starting = WorkerLauncher
       hostThread <- liftIO myThreadId
       let isStarting = (== Just service.serviceId) <$> readIORef starting
       liftIO $ writeIORef starting (Just service.serviceId)
-      (_, _, _, handle) <- liftIO $
-        createProcess $ proc (toString command.executable) (map toString command.arguments)
+      environment <- liftIO getEnvironment
+      (_, _, _, handle) <- liftIO $ createProcess $
+        (proc (toString command.executable) (map toString command.arguments))
+          { env = Just $ oneOpenBlasThread environment }
       terminated <- liftIO $ newIORef False
       void $ liftIO $ forkIO $ waitForProcess handle >>= \case
         ExitSuccess -> pure ()
