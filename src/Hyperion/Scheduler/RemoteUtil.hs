@@ -21,21 +21,23 @@ import Control.Concurrent.MVar             (newEmptyMVar, putMVar, readMVar,
 import Control.DeepSeq                     (NFData (..))
 import Control.Distributed.Process         (Closure, NodeId, Process, ProcessId,
                                             ProcessMonitorNotification (..),
-                                            SendPort, getSelfPid, kill, link,
+                                            SendPort, catchExit, exit,
+                                            getSelfPid, kill, link,
                                             matchChan, matchIf,
                                             matchSTM, monitor, newChan,
                                             receiveTimeout, receiveWait,
                                             reconnectPort, sendChan, spawnLocal)
-import Control.Distributed.Process.Async   (Async, AsyncResult (..), async,
-                                            asyncLinked, asyncWorker, cancel,
-                                            task, wait, waitSTM, waitTimeout)
+import Control.Distributed.Process.Async   (Async, async,
+                                            cancel, task, wait, waitSTM,
+                                            waitTimeout)
 import Control.Distributed.Process.Closure (SerializableDict (..))
 import Control.Exception                   (BlockedIndefinitelyOnMVar (..),
                                             Exception, SomeException,
                                             fromException, handle, throwTo)
-import Control.Monad                       (void, when)
-import Control.Monad.Catch                 (bracket, catch, finally, mask,
-                                            onException, throwM, try)
+import Control.Monad                       (when)
+import Control.Monad.Catch                 (bracket, catch, catchIf,
+                                            finally, mask, onException,
+                                            throwM, try)
 import Control.Monad.IO.Class              (liftIO)
 import Control.Monad.Reader                (ask, asks, runReaderT)
 import Control.Monad.Trans                 (lift)
@@ -45,6 +47,7 @@ import Data.Maybe                          (isNothing)
 import Data.Time.Clock                     (NominalDiffTime, UTCTime,
                                             diffUTCTime, getCurrentTime)
 import Data.Typeable                       (Typeable)
+import GHC.Generics                        (Generic)
 import Hyperion                            (Dict (..), Job, JobEnv (..),
                                             Serializable, Static, cAp,
                                             closureDict)
@@ -87,32 +90,44 @@ asyncLocalJob j = do
   jobEnv <- ask
   lift $ async $ task $ runReaderT j jobEnv
 
--- | (asyncLinked . task) but for Job monad
--- NB: here "linked" means that the task links to the parent, and will abort if it dies.
--- Parent does not link to the task!
--- Use e.g. throwOnAsyncFailed (see below) to monitor job failures.
-asyncLinkedLocalJob :: (Binary a, Typeable a) => Job a -> Job (Async a)
-asyncLinkedLocalJob j = do
-  jobEnv <- ask
-  lift $ asyncLinked $ task $ runReaderT j jobEnv
+-- | A local process failed: thrown to the one who started it, with the process and
+-- its error.
+data LocalProcessFailed = MkLocalProcessFailed !ProcessId !String
+  deriving (Show, Exception)
 
--- | Run the Job in a new local process, and return at once. The process ends if
--- the caller does. If the Job fails, 'LocalProcessFailed' is thrown to the
--- caller.
---
--- 'asyncLinkedLocalJob' instead returns only after the new process has begun
--- and has sent back its id. Where many threads share the CPUs, the caller waits
--- its turn for that. Use this to start many processes one after the other.
-spawnLinkedLocalJob :: Job () -> Job ()
+-- | Run the Job in a new local process, and return at once, before the process
+-- has begun. It ends if the caller does, or with 'endLinkedLocalJobs'. If the Job
+-- fails, 'LocalProcessFailed' is thrown to the caller before the process ends, so
+-- that a caller who waits for the end gets the failure.
+spawnLinkedLocalJob :: Job () -> Job ProcessId
 spawnLinkedLocalJob j = do
-  caller <- lift getSelfPid
-  callerThread <- liftIO myThreadId
-  void $ spawnLocalJob $ do
-    lift $ link caller
-    j `catch` \(e :: SomeException) -> do
-      self <- lift getSelfPid
-      -- If the caller has ended, this does nothing.
-      liftIO $ throwTo callerThread $ MkLocalProcessFailed self $ show e
+  jobEnv <- ask
+  lift $ do
+    caller <- getSelfPid
+    callerThread <- liftIO myThreadId
+    spawnLocal $ do
+      link caller
+      runReaderT j jobEnv `catchExit` (\_ NoLongerNeeded -> pure ())
+        `catch` \(e :: SomeException) -> do
+          self <- getSelfPid
+          -- If the caller has ended, this does nothing.
+          liftIO $ throwTo callerThread $ MkLocalProcessFailed self $ show e
+
+-- | Why 'endLinkedLocalJobs' ends a process.
+data NoLongerNeeded = NoLongerNeeded
+  deriving stock (Show, Generic)
+  deriving anyclass (Binary)
+
+-- | End processes that 'spawnLinkedLocalJob' started, and wait until they have
+-- ended. What they throw from now on is ignored: it would replace the error that
+-- made the caller end them.
+endLinkedLocalJobs :: [ProcessId] -> Process ()
+endLinkedLocalJobs pids = do
+  mapM_ (`exit` NoLongerNeeded) pids
+  waitForAll
+  where
+    waitForAll = catchIf isOneOfThem (mapM_ waitUntilEnded pids) (const waitForAll)
+    isOneOfThem (MkLocalProcessFailed pid _) = pid `elem` pids
 
 -- | Thrown to the action of 'runUntil' to stop it.
 data RunUntilStopped = RunUntilStopped
@@ -154,23 +169,6 @@ runUntil deadline action = do
         | Just RunUntilStopped <- fromException e -> pure Nothing
         | otherwise                               -> throwM e
       Nothing -> pure Nothing
-
--- | A local process failed: thrown to the one who started it, with the process and
--- its error.
-data LocalProcessFailed = MkLocalProcessFailed !ProcessId !String
-  deriving (Show, Exception)
-
-throwOnAsyncFailed :: (Show a) => Async a -> Process ()
-throwOnAsyncFailed asyncHandle = do
-  tid <- liftIO myThreadId
-  let asyncPid = asyncWorker asyncHandle
-  _ <- spawnLocal $ do
-    result <- wait asyncHandle
-    case result of
-      AsyncDone _    -> return ()
-      AsyncCancelled -> return ()
-      _              -> liftIO $ throwTo tid $ MkLocalProcessFailed asyncPid $ show result
-  return ()
 
 toSerializableDict :: Typeable a => Closure (Dict (Serializable a) -> SerializableDict a)
 toSerializableDict = static (\Dict -> SerializableDict)

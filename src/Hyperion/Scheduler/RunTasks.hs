@@ -19,12 +19,10 @@ import Control.Concurrent.STM                       (atomically)
 import Control.Concurrent.Utils                     (Lock, mkExclusiveLock,
                                                      withLock)
 import Control.DeepSeq                              (force)
-import Control.Distributed.Process                  (getSelfPid)
-import Control.Distributed.Process.Async            (Async)
-import Control.Distributed.Process.Async            qualified as Async
+import Control.Distributed.Process                  (ProcessId, getSelfPid)
 import Control.Exception                            (ErrorCall, evaluate)
 import Control.Monad                                (foldM, forM_, forever,
-                                                     unless, void)
+                                                     unless)
 import Control.Monad.Catch                          (Handler (..), catch,
                                                      catches, finally,
                                                      onException, throwM)
@@ -68,10 +66,9 @@ import Hyperion.Scheduler.FileService               (FileService, Response (..),
                                                      reserveFilesOnNode,
                                                      withFileService)
 import Hyperion.Scheduler.RemoteUtil                (LocalProcessFailed (..),
-                                                     asyncLinkedLocalJob,
+                                                     endLinkedLocalJobs,
                                                      getJobNodes, runUntil,
                                                      spawnLinkedLocalJob,
-                                                     throwOnAsyncFailed,
                                                      waitUntilEnded)
 import Hyperion.Scheduler.RunTasks.NodeStatus       (NodeStatus)
 import Hyperion.Scheduler.RunTasks.NodeStatus       qualified as NodeStatus
@@ -476,7 +473,7 @@ monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finished
   report initProgressMap
   start <- liftIO getCurrentTime
 
-  monitorStallingHandle <- lift $ Async.asyncLinked $ Async.task $ do
+  stallMonitor <- spawnLinkedLocalJob $ do
     task <- liftIO $ atomically $ waitForStall stallDetector
     _ <- Log.throwError $
       "All nodes are stalling: no tasks are running and the next task cannot be taken \
@@ -484,13 +481,12 @@ monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finished
       show ( taskTag task, taskOutputPaths task, taskMinThreads InProgressRun task
            , taskFilesToCleanup config task )
     return ()
-  lift $ throwOnAsyncFailed monitorStallingHandle
 
   let initDepCounts = TaskGraph.dependencyCounts taskGraph
   -- TODO initialize initCleanupDepCounts here instead of passing it
   go start initDepCounts initCleanupDepCounts initProgressMap
 
-  _ <- lift $ Async.cancelWait monitorStallingHandle
+  lift $ endLinkedLocalJobs [stallMonitor]
 
   finish <- liftIO getCurrentTime
   Log.event "Finished"
@@ -638,23 +634,21 @@ runTaskMap config deadline taskMap = do
       liftIO $ atomically $ mapM_ (TPrioQueue.write taskQueue) moreIndependentTasks
       nodeLoopMap
         :: Map Node
-             (Shared IO NodeStatus, Async ())
+             (Shared IO NodeStatus, ProcessId)
         <- flip Map.traverseWithKey initialAllocs $
         \node alloc -> do
           nodeStatusVar <- liftIO $ newShared NodeStatus.empty
           lastRefusedVar <- liftIO $ newIORef False
           -- TODO: move workerPool to nodeStatusVar?
-          loopHandle <- asyncLinkedLocalJob $ do
+          nodeLoop <- spawnLinkedLocalJob $
             -- NB: If we don't catch an exception here, then
             -- `withReusableWorkerPool.release` will be called before rethrowing (and logging) it.
             -- `release` will kill other workers, causing other exceptions (DiedDisconnect).
             -- Thus the original exception will be lost.
             -- To prevent that, we catch, log and rethrow it.
-            -- NB: `cancelWait` send `kill`signal to `runNodeLoop`,
-            -- thus catching @SomeException will lead to logging unnecessary error message:
-            --   ERROR: killed-by=pid://exp-9-55.expanse.sdsc.edu:41403:0:26,reason=cancel
-            -- Thus we choose catch only certain popular exception types.
-            -- (Exception type for `kill` is not exposed, so we cannot ignore `kill` and catch everything else.)
+            -- NB: `endLinkedLocalJobs` ends a node loop with an exception too, thus
+            -- catching @SomeException here would log an error in every run.
+            -- Thus we choose to catch only certain popular exception types.
             -- For example, LocalProcessFailed is thrown when a remote task throws exception.
             -- TODO: what other exceptions should we catch?
             -- TODO: implement graceful exit for runNodeLoop.
@@ -679,28 +673,19 @@ runTaskMap config deadline taskMap = do
                 , Handler (Log.throw  @_ @LocalProcessFailed)
                 , Handler (Log.throw  @_ @RemoteError)
                 ]
-          lift $ throwOnAsyncFailed loopHandle
-          pure (nodeStatusVar, loopHandle)
+          pure (nodeStatusVar, nodeLoop)
       let
-        nodeLoopHandleMap = fmap snd nodeLoopMap
         nodeStatusMap  = fmap fst nodeLoopMap
 
-      cleanupLoopHandle <- asyncLinkedLocalJob $ cleanupLoop config fileService stallDetector cleanupQueue
-      lift $ throwOnAsyncFailed cleanupLoopHandle
+      cleanup <- spawnLinkedLocalJob $ cleanupLoop config fileService stallDetector cleanupQueue
 
       let
-        -- Cancel all before waiting for any: one that fails meanwhile would
-        -- interrupt the wait.
-        -- NB: we use cancel instead of e.g. cancelKill to ensure that nodeLoop task will finish with AsyncCancelled.
-        -- Finishing with AsyncFailed or AsyncLinkFailed will trigger throwOnAsyncFailed.
-        -- At the deadline, or in a failed run, this also kills the running tasks: they are linked to their nodeLoop.
-        cancelNodeLoops = lift $ do
-          mapM_ Async.cancel nodeLoopHandleMap
-          mapM_ (waitUntilEnded . Async.asyncWorker) nodeLoopHandleMap
+        -- At the deadline, or in a failed run, this also ends the running tasks: they are linked to their node loop.
+        endNodeLoops = lift $ endLinkedLocalJobs $ map snd $ Map.elems nodeLoopMap
 
       -- The node loops end before the services that they use, also in a failed run.
-      finished <- flip onException (lift $ Async.cancel cleanupLoopHandle) $
-        flip finally cancelNodeLoops $ finishesBefore deadline $ monitorProgressAndDeps
+      finished <- flip onException (lift $ endLinkedLocalJobs [cleanup]) $
+        flip finally endNodeLoops $ finishesBefore deadline $ monitorProgressAndDeps
         config
         taskQueue
         taskQueueNotifier
@@ -713,7 +698,7 @@ runTaskMap config deadline taskMap = do
         nodeStatusMap
         (ProgressMap.fromTasksTodo (TaskGraph.keys taskGraph))
       -- The cleanup loop exits only after all tasks finish.
-      void $ lift $ (if finished then Async.wait else Async.cancelWait) cleanupLoopHandle
+      lift $ if finished then waitUntilEnded cleanup else endLinkedLocalJobs [cleanup]
       records <- flushQueue taskRecordQueue
       reportAfterRun records
       -- The deadline can come after the last task finished.

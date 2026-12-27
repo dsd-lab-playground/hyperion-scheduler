@@ -11,8 +11,9 @@ import Control.Concurrent                         (threadDelay)
 import Control.Concurrent.MVar                    (newEmptyMVar, putMVar,
                                                    takeMVar)
 import Control.Distributed.Process                (Process, SendPort,
-                                                   getSelfPid, liftIO, newChan,
-                                                   receiveChan, sendChan)
+                                                   getProcessInfo, getSelfPid,
+                                                   liftIO, newChan, receiveChan,
+                                                   sendChan)
 import Control.Distributed.Process.Internal.Types (LocalNode, localConnections,
                                                    withValidLocalState)
 import Control.Distributed.Process.Node           (forkProcess, initRemoteTable,
@@ -20,14 +21,16 @@ import Control.Distributed.Process.Node           (forkProcess, initRemoteTable,
 import Control.Exception                          (AssertionFailed (..),
                                                    ErrorCall (..), throwIO)
 import Control.Monad                              (forM_, replicateM, unless)
-import Control.Monad.Catch                        (try)
+import Control.Monad.Catch                        (finally, try)
 import Control.Monad.Reader                       (lift)
 import Data.Accessor                              ((^.))
 import Data.List                                  (isInfixOf)
 import Data.Map.Strict                            qualified as Map
+import Data.Maybe                                 (isNothing)
 import Hyperion                                   (Job)
 import Hyperion.Job                               (runJobLocal')
 import Hyperion.Scheduler.RemoteUtil              (LocalProcessFailed (..),
+                                                   endLinkedLocalJobs,
                                                    sendChanAndDisconnect,
                                                    spawnLinkedLocalJob,
                                                    spawnLocalJob,
@@ -46,8 +49,20 @@ expect label cond = do
 -- one who started it gets it.
 failureOfLinkedJob :: Job (Either LocalProcessFailed ())
 failureOfLinkedJob = try $ do
-  spawnLinkedLocalJob $ liftIO $ throwIO $ ErrorCall "the task failed"
-  liftIO $ threadDelay 60_000_000
+  linked <- spawnLinkedLocalJob $ liftIO $ throwIO $ ErrorCall "the task failed"
+  lift $ waitUntilEnded linked
+
+-- | Whether 'endLinkedLocalJobs' ends a process, and the one who started it goes
+-- on without an exception, though the process fails while it ends.
+endsLinkedJob :: Job Bool
+endsLinkedJob = do
+  started <- liftIO newEmptyMVar
+  linked <- spawnLinkedLocalJob $ liftIO $
+    (putMVar started () >> threadDelay 60_000_000)
+      `finally` throwIO (ErrorCall "the cleanup failed")
+  liftIO $ takeMVar started
+  lift $ endLinkedLocalJobs [linked]
+  lift $ isNothing <$> getProcessInfo linked
 
 -- | Returns only if a process that was started with 'spawnLinkedLocalJob' ends
 -- when the one who started it has ended.
@@ -55,7 +70,7 @@ waitForLinkedJobToEnd :: Job ()
 waitForLinkedJobToEnd = do
   started <- liftIO newEmptyMVar
   _ <- spawnLocalJob $ do
-    spawnLinkedLocalJob $ do
+    _ <- spawnLinkedLocalJob $ do
       lift getSelfPid >>= liftIO . putMVar started
       liftIO $ threadDelay 60_000_000
     -- Not before the process has linked itself to this one.
@@ -93,14 +108,17 @@ connectionsAfterSending sendOn = do
 runTest :: IO ()
 runTest = do
   jobs <- timeout 30_000_000 $ runJobLocal' $ do
-    failure <- failureOfLinkedJob
+    -- Many times: a failure that comes after the end of its process would be
+    -- lost only now and then.
+    failures <- replicateM 200 failureOfLinkedJob
     waitForLinkedJobToEnd
-    pure failure
+    ended <- endsLinkedJob
+    pure (failures, ended)
   case jobs of
-    Just (Left (MkLocalProcessFailed _ message)) ->
-      expect "the error of a linked job is thrown to the one who started it" $
-        "the task failed" `isInfixOf` message
-    Just (Right ()) -> throwIO $ AssertionFailed "FAILED: the error of a linked job was lost"
+    Just (failures, ended) -> do
+      expect "the error of a linked job reaches the one who waits for its end" $
+        all isTaskFailure failures
+      expect "a linked job that is ended is not a failure" ended
     Nothing -> throwIO $ AssertionFailed
       "FAILED: a linked job ends with the one who started it, and its error arrives"
   putStrLn "ok: a linked job ends with the one who started it"
@@ -110,3 +128,6 @@ runTest = do
   left <- connectionsAfterSending sendChanAndDisconnect
   expect "sendChanAndDisconnect leaves none, and its messages arrive" $ left == kept - 10
   putStrLn "All local process tests passed."
+  where
+    isTaskFailure (Left (MkLocalProcessFailed _ message)) = "the task failed" `isInfixOf` message
+    isTaskFailure (Right ())                              = False
