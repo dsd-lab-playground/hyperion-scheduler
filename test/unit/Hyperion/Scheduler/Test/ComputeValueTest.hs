@@ -14,6 +14,7 @@ import Control.Monad                   (unless)
 import Data.Aeson                      (ToJSON)
 import Data.Binary                     (Binary)
 import Data.IORef                      (IORef, atomicModifyIORef', readIORef)
+import Data.Set                        qualified as Set
 import Hyperion                        (Dict (..), defaultHostNameStrategy,
                                         runProcessLocal)
 import Hyperion.OsString               (fromString)
@@ -21,7 +22,8 @@ import Hyperion.Scheduler.PathResolver (PathResolver (..))
 import Hyperion.Scheduler.StatKey      (ToFileStatKey)
 import Hyperion.Scheduler.Task.Task    (ComputeValue (..), DepKeys,
                                         ReadValue (..), SaveValue, Task (..),
-                                        TaskKey, ValueType, computeAndWrite)
+                                        TaskKey, ValueType, computeAndWrite,
+                                        outKeys)
 import Hyperion.Scheduler.Test.Counted (counted, newCounter, resetCounter)
 import Hyperion.Util.EncodeFile        (decodeStoreFile, encodeStoreFileAtomic)
 import System.Directory                (createDirectory, getTemporaryDirectory,
@@ -100,6 +102,10 @@ runTest = do
       (resolvePath resolver (MkInKey i)) (10 * i :: Int))
     [1 .. 3]
   resetCounter computations
+  expect "a computed value writes just its own key" $
+    outKeys () key == Set.singleton key
+  planned <- readIORef computations
+  expect "checking an output does not enumerate its inputs" $ planned == 0
   resetCounter inputReads
   runProcessLocal defaultHostNameStrategy $
     computeAndWrite Dict 1 (MkTask resolver () key)
