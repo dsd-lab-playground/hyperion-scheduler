@@ -150,7 +150,8 @@ testNode = MkNode
   }
 
 -- | A record of a task having run, as 'runTasks' would have written it. The
--- estimates it carries are the ones the task was scheduled on.
+-- estimates it carries are the ones the task was scheduled on. The task took
+-- 98 of the 100 seconds that its request took. On no CPUs, it ran no computation.
 estRecord
   :: String -> NumCPUs -> Maybe MemorySize -> FileSize -> TaskRecord EstTask
 estRecord name numCpus memory fileSize = MkTaskRecord
@@ -198,8 +199,8 @@ testStatsOverrideKeepsOwnEstimate = do
     schedulingEstimate estimates.memory == 8 * 1024 * 1024
   expect "the task's own memory model is kept" $
     modelEstimate estimates.memory == ownMemory
-  expect "measured runtime is used" $
-    schedulingEstimate estimates.runtime 4 /= modelEstimate estimates.runtime 4
+  expect "the measured time on the worker is used, without the wait for it" $
+    abs (schedulingEstimate estimates.runtime 4 - 98) < 1e-6
   expect "the task's own runtime model is kept" $
     modelEstimate estimates.runtime 4 == defaultRuntimeEstimate ownMemory 4
 

@@ -253,7 +253,8 @@ sumRecord total largest memory runtime outputSize = MkTaskRecord
   { task                = ()
   , taskFetchTime       = 0
   , taskStart           = UTCTime (fromGregorian 2026 1 1) 0
-  , taskRuntime         = runtime
+    -- With a long wait, which must not count.
+  , taskRuntime         = runtime + 1000
   , taskTimeOnWorker    = Just runtime
   , taskMemory          = Just memory
   , taskNode            = testNode

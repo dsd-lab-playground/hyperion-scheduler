@@ -108,9 +108,11 @@ data TaskRecord a = MkTaskRecord
     -- ^ When the master sent the task off.
   , taskRuntime         :: NominalDiffTime
     -- ^ From 'taskStart' until the master had the result: also the wait for a
-    -- worker process, and the messages.
+    -- worker process, and the messages. Only for people to look at: the wait
+    -- depends on how busy the node was, not on the task.
   , taskTimeOnWorker    :: Maybe NominalDiffTime
-    -- ^ How long the task itself ran. 'Nothing' if it runs no computation.
+    -- ^ How long the task itself ran: the time that statistics are made of, and
+    -- that estimates are compared with. 'Nothing' if it runs no computation.
   , taskMemory          :: Maybe MemorySize
   , taskNode            :: Node
   , taskNumCPUs         :: NumCPUs
@@ -139,7 +141,8 @@ data TaskRecord a = MkTaskRecord
 data ScheduledEstimates = MkScheduledEstimates
   { memory    :: Estimate MemorySize
   , runtime   :: Estimate NominalDiffTime
-    -- ^ At the 'NumCPUs' the task was given, so it pairs with 'taskRuntime'.
+    -- ^ At the 'NumCPUs' the task was given, so it pairs with
+    -- 'taskTimeOnWorker'.
   , fileSizes :: Map FileStatKey (Estimate FileSize)
     -- ^ Keyed as 'taskFileSizes' is, so predicted and actual sizes line up key
     -- by key. Output files only, because those are the ones a run measures; an
@@ -165,8 +168,8 @@ taskEstimatesAt numCpus estimation = MkScheduledEstimates
 
 -- | Measured resource usage over what was predicted for it, so a ratio above
 -- one means the run used more than predicted -- the dangerous direction for
--- memory. 'Nothing' where nothing could be scored: no memory figure was
--- measured, or the prediction was zero and no ratio exists.
+-- memory. 'Nothing' where nothing could be scored: the figure was not measured,
+-- or the prediction was zero and no ratio exists.
 data Accuracy = MkAccuracy
   { memory  :: Maybe (Trials Double)
   , runtime :: Maybe (Trials Double)
@@ -225,7 +228,9 @@ accuracyWith groupKey predict records = getMonoidalMap $ foldMap one records
           { memory = do
               measured <- record.taskMemory
               ratio (realToFrac measured) (realToFrac memory)
-          , runtime = ratio (realToFrac record.taskRuntime) (realToFrac runtime)
+          , runtime = do
+              measured <- record.taskTimeOnWorker
+              ratio (realToFrac measured) (realToFrac runtime)
           }
     ratio measured prediction
       | prediction <= 0 = Nothing
@@ -309,10 +314,11 @@ newtype TaskResourceMap = MkTaskResourceMap (Map NumCPUs (TaskResources (Maybe (
   deriving newtype (FromJSON, ToJSON, NFData)
   deriving (Semigroup, Monoid) via (MonoidalMap NumCPUs (TaskResources (Maybe (Trials Double))))
 
-taskResourceMapSingleton :: TaskRecord a -> TaskResourceMap
-taskResourceMapSingleton record = MkTaskResourceMap $
+-- | What the task of the record used, given how long it ran.
+taskResourceMapSingleton :: NominalDiffTime -> TaskRecord a -> TaskResourceMap
+taskResourceMapSingleton time record = MkTaskResourceMap $
   Map.singleton record.taskNumCPUs $ MkTaskResources
-  { runtime = Just $ singleTrial (realToFrac record.taskRuntime)
+  { runtime = Just $ singleTrial (realToFrac time)
   , memory  = fmap (singleTrial . realToFrac) record.taskMemory
   }
 
@@ -471,19 +477,13 @@ newtype TaskStats =
 -- ones -- statistics can be rebuilt offline.
 recordToStats :: TaskRecord a -> TaskAndFileStats
 recordToStats record = MkTaskAndFileStats taskStats fileStats where
-  -- A task with no stat key contributes no resource statistics: it performed
-  -- no computation, so the only thing its runtime would measure is scheduler
-  -- bookkeeping. Its file sizes (if any) are still recorded below.
-  --
-  -- The same goes for a task that ran on no CPUs, which is how a task that does
-  -- not run remotely appears here. Beyond measuring nothing, such an
-  -- observation cannot be fitted: 'fitSpeedup' interpolates towards the origin,
-  -- so a sample at zero CPUs divides by zero and yields a curve of NaN and
-  -- infinity for every CPU count.
-  taskStats = MkTaskStats $ case record.taskStatKey of
-    Just statKey | record.taskNumCPUs > 0 ->
+  -- Only a task that ran a computation has resource statistics. It had at least
+  -- one CPU for that, which 'fitSpeedup' needs. The file sizes of any task are
+  -- recorded below.
+  taskStats = MkTaskStats $ case (record.taskStatKey, record.taskTimeOnWorker) of
+    (Just statKey, Just time) ->
       Map.singleton statKey $ Map.singleton
-        (summaryOf record.taskInputSummary) (taskResourceMapSingleton record)
+        (summaryOf record.taskInputSummary) (taskResourceMapSingleton time record)
     _ -> Map.empty
   fileStats = MkFileStats $ Map.map
     (Map.singleton (summaryOf record.taskProducerSummary) . toTrials)
