@@ -1,4 +1,5 @@
 {-# LANGUAGE DeriveAnyClass        #-}
+{-# LANGUAGE DerivingStrategies    #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE LambdaCase            #-}
 {-# LANGUAGE NoFieldSelectors      #-}
@@ -55,7 +56,7 @@ import Control.Monad                 (forM, forM_, forever, join, replicateM_,
 import Control.Monad.Catch           (bracket, onException, throwM, try)
 import Control.Monad.Extra           (unlessM, whenM)
 import Data.Aeson                    ((.=))
-import Data.Binary                   (Binary)
+import Data.Binary                   (Binary, decode, encode)
 import Data.ByteString.Lazy          (ByteString)
 import Data.IORef                    (IORef, modifyIORef', newIORef, readIORef,
                                       writeIORef)
@@ -90,8 +91,22 @@ newtype NodeSupervisor = NodeSupervisor ProcessId
 
 type Reply = Either String ByteString
 
-data TaskRequest = TaskRequest (Closure (Process ByteString)) (SendPort Reply)
-  deriving (Generic, Binary)
+-- | A task's closure as the bytes that the worker decodes. The supervisor only
+-- passes them on. A closure names every instance that its task needs, which makes
+-- tens of kilobytes, and to decode and encode it on the way would cost the
+-- supervisor more than all the rest that it does for a task.
+newtype EncodedClosure = MkEncodedClosure ByteString
+  deriving newtype (Binary)
+
+encodeClosure :: Closure (Process ByteString) -> EncodedClosure
+encodeClosure = MkEncodedClosure . encode
+
+decodeClosure :: EncodedClosure -> Closure (Process ByteString)
+decodeClosure (MkEncodedClosure bytes) = decode bytes
+
+data TaskRequest = TaskRequest EncodedClosure (SendPort Reply)
+  deriving stock (Generic)
+  deriving anyclass (Binary)
 
 requestId :: TaskRequest -> SendPortId
 requestId (TaskRequest _ replyPort) = sendPortId replyPort
@@ -123,7 +138,7 @@ runOnNodeSupervisor
   -> Process ByteString
 runOnNodeSupervisor (NodeSupervisor pid) slot closure = do
   (replyPort, replies) <- newChan
-  let request = TaskRequest closure replyPort
+  let request = TaskRequest (encodeClosure closure) replyPort
   reply <- bracket (monitor pid) unmonitor $ \ref -> do
     send pid $ RunTask slot request
     receiveWait
@@ -280,10 +295,10 @@ slotLoop st workerCommand logFile = do
       sendReply request reply
     -- Send the task to the worker and wait for its reply, its death, or a
     -- cancellation. Also returns the monitor if it is still active.
-    runRequest request@(TaskRequest closure _) taskPort = do
+    runRequest request@(TaskRequest encodedClosure _) taskPort = do
       ref <- monitor $ sendPortProcessId $ sendPortId taskPort
       (replyPort, replies) <- newChan
-      sendChanAndDisconnect taskPort $ TaskRequest closure replyPort
+      sendChanAndDisconnect taskPort $ TaskRequest encodedClosure replyPort
       receiveWait
         [ matchChan replies $ \reply -> pure (reply, Just ref)
         , matchIf (isDeathOf ref) $ \(ProcessMonitorNotification _ _ reason) ->
@@ -354,8 +369,9 @@ taskReceiver announcePort = do
   liftIO $ setCapabilities 1
   (taskPort, tasks) <- newChan
   sendChan announcePort taskPort
-  TaskRequest closure replyPort <- receiveChan tasks
-  sendChan replyPort =<< tryLogException (join (unClosure closure))
+  TaskRequest encodedClosure replyPort <- receiveChan tasks
+  sendChan replyPort =<<
+    tryLogException (join (unClosure (decodeClosure encodedClosure)))
   -- Do not exit until the worker shuts down: the slot monitors this process,
   -- and the notice of its exit could overtake the reply.
   liftIO $ forever $ threadDelay maxBound
