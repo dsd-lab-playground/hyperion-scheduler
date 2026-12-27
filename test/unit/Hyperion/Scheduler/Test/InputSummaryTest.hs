@@ -264,7 +264,7 @@ sumRecord total largest memory runtime outputSize = MkTaskRecord
       { memory  = EstimatedByTask 0
       , runtime = EstimatedByTask 0
       }
-  , taskOutputFiles     = Map.singleton (encodeFileStatKey MkSumStatKey)
+  , taskOutputFileSizes = Map.singleton (encodeFileStatKey MkSumStatKey)
       MkOutputFileSizes
         { estimated = EstimatedByTask 0, measured = [outputSize] }
   , taskStatKey         = Just (encodeStatKey MkSumStatKey)

@@ -392,7 +392,7 @@ runNodeLoop
         -- What the task was scheduled on, recorded next to what it used, so
         -- that estimates can be checked against reality after the run.
         , taskEstimates       = taskEstimatesAt numCpus (taskEstimation task)
-        , taskOutputFiles     =
+        , taskOutputFileSizes =
             outputFileSizes (taskOutputs task) res.remoteTaskFileSizes
         , taskStatKey         = taskStatKey task
         , taskInputSummary    = inputSummary

@@ -166,7 +166,7 @@ estRecord name numCpus memory fileSize = MkTaskRecord
   , taskNode            = testNode
   , taskNumCPUs         = numCpus
   , taskEstimates       = taskEstimatesAt numCpus (taskEstimation scheduledTask)
-  , taskOutputFiles     = outputFileSizes outputs $
+  , taskOutputFileSizes = outputFileSizes outputs $
       Map.fromList [(output.path, fileSize) | output <- Set.toList outputs]
   , taskStatKey         = taskStatKey task
   , taskInputSummary    = Just unitSummary
