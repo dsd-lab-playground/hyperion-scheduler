@@ -21,7 +21,8 @@ import Control.Concurrent.MVar             (newEmptyMVar, putMVar, readMVar,
 import Control.DeepSeq                     (NFData (..))
 import Control.Distributed.Process         (Closure, NodeId, Process, ProcessId,
                                             ProcessMonitorNotification (..),
-                                            SendPort, kill, matchChan, matchIf,
+                                            SendPort, getSelfPid, kill, link,
+                                            matchChan, matchIf,
                                             matchSTM, monitor, newChan,
                                             receiveTimeout, receiveWait,
                                             reconnectPort, sendChan, spawnLocal)
@@ -32,7 +33,7 @@ import Control.Distributed.Process.Closure (SerializableDict (..))
 import Control.Exception                   (BlockedIndefinitelyOnMVar (..),
                                             Exception, SomeException,
                                             fromException, handle, throwTo)
-import Control.Monad                       (when)
+import Control.Monad                       (void, when)
 import Control.Monad.Catch                 (bracket, catch, finally, mask,
                                             onException, throwM, try)
 import Control.Monad.IO.Class              (liftIO)
@@ -94,6 +95,24 @@ asyncLinkedLocalJob :: (Binary a, Typeable a) => Job a -> Job (Async a)
 asyncLinkedLocalJob j = do
   jobEnv <- ask
   lift $ asyncLinked $ task $ runReaderT j jobEnv
+
+-- | Run the Job in a new local process, and return at once. The process ends if
+-- the caller does. If the Job fails, 'AsyncFailedException' is thrown to the
+-- caller.
+--
+-- 'asyncLinkedLocalJob' instead returns only after the new process has begun
+-- and has sent back its id. Where many threads share the CPUs, the caller waits
+-- its turn for that. Use this to start many processes one after the other.
+spawnLinkedLocalJob :: Job () -> Job ()
+spawnLinkedLocalJob j = do
+  caller <- lift getSelfPid
+  callerThread <- liftIO myThreadId
+  void $ spawnLocalJob $ do
+    lift $ link caller
+    j `catch` \(e :: SomeException) -> do
+      self <- lift getSelfPid
+      -- If the caller has ended, this does nothing.
+      liftIO $ throwTo callerThread $ AsyncFailedException self $ show e
 
 -- | Thrown to the action of 'runUntil' to stop it.
 data RunUntilStopped = RunUntilStopped

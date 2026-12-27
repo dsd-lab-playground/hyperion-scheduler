@@ -10,6 +10,7 @@ import Hyperion.Scheduler.Test.EstimateTest         qualified as EstimateTest
 import Hyperion.Scheduler.Test.FileCopiesTest       qualified as FileCopiesTest
 import Hyperion.Scheduler.Test.FileUsagesTest       qualified as FileUsagesTest
 import Hyperion.Scheduler.Test.InputSummaryTest     qualified as InputSummaryTest
+import Hyperion.Scheduler.Test.LocalProcessesTest   qualified as LocalProcessesTest
 import Hyperion.Scheduler.Test.RemoteServiceTest    qualified as RemoteServiceTest
 import Hyperion.Scheduler.Test.RunUntilTest         qualified as RunUntilTest
 import Hyperion.Scheduler.Test.SharedTest           qualified as SharedTest
@@ -44,6 +45,7 @@ main = do
   WorkerPoolTest.runTest
   SharedTest.runTest
   RemoteServiceTest.runTest
+  LocalProcessesTest.runTest
   TaskDistributionTest.runTest
   StallDetectorTest.runTest
   TakeTaskTest.runTest

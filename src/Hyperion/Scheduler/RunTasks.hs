@@ -70,6 +70,7 @@ import Hyperion.Scheduler.FileService               (FileService, Response (..),
 import Hyperion.Scheduler.RemoteUtil                (AsyncFailedException (..),
                                                      asyncLinkedLocalJob,
                                                      getJobNodes, runUntil,
+                                                     spawnLinkedLocalJob,
                                                      throwOnAsyncFailed,
                                                      waitUntilEnded)
 import Hyperion.Scheduler.RunTasks.NodeStatus       (NodeStatus)
@@ -288,17 +289,12 @@ runNodeLoop
 
     runRemoteTasks :: CPUAllocation (EstimatedTask a) -> Job ()
     runRemoteTasks allocation = do
-      let
-        allocList = Map.toList allocation
-        spawnTask alloc = do
-          asyncTaskHandle <- asyncLinkedLocalJob $ remoteRunAndUpdateNodeStatus alloc
-          lift $ throwOnAsyncFailed asyncTaskHandle
-
+      let allocList = Map.toList allocation
       liftIO $ atomically $ recordStarted stallDetector (length allocList)
       -- Add all the tasks to NodeStatus
       liftIO $ Shared.withWrite_ nodeStatusVar $
         \s -> foldr NodeStatus.addTask s allocList
-      mapM_ spawnTask allocList
+      mapM_ (spawnLinkedLocalJob . remoteRunAndUpdateNodeStatus) allocList
 
     -- Run a RemoteTask and update NodeStatus when the task is
     -- finished.

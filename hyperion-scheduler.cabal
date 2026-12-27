@@ -150,6 +150,7 @@ test-suite hyperion-scheduler-unit-test
       Hyperion.Scheduler.Test.FileCopiesTest
       Hyperion.Scheduler.Test.FileUsagesTest
       Hyperion.Scheduler.Test.InputSummaryTest
+      Hyperion.Scheduler.Test.LocalProcessesTest
       Hyperion.Scheduler.Test.RemoteServiceTest
       Hyperion.Scheduler.Test.RunUntilTest
       Hyperion.Scheduler.Test.SharedTest
@@ -175,6 +176,7 @@ test-suite hyperion-scheduler-unit-test
     , bootstrap-build
     , bytestring
     , containers
+    , data-accessor
     , directory
     , distributed-process
     , distributed-process-async
@@ -186,6 +188,7 @@ test-suite hyperion-scheduler-unit-test
     , hyperion-util
     , mtl
     , network
+    , network-transport-tcp
     , stm
     , store
     , text

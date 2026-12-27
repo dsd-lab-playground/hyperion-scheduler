@@ -102,6 +102,7 @@ tests:
     - bootstrap-build
     - bytestring
     - containers
+    - data-accessor
     - directory
     - distributed-process
     - distributed-process-async
@@ -113,6 +114,7 @@ tests:
     - hyperion-util
     - mtl
     - network
+    - network-transport-tcp
     - stm
     - store
     - text
