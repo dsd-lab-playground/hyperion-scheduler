@@ -60,6 +60,7 @@ import Hyperion.Scheduler.Task.Task          (DepKeys, Task (..), TaskKey (..),
                                               TaskKind (..), getPath,
                                               taskShapeOf)
 import Hyperion.Scheduler.Test.Counted       (counted, newCounter, resetCounter)
+import Hyperion.Scheduler.TaskWait           (noWait)
 import Hyperion.Scheduler.Types              (Estimate (..), FileSize,
                                               MemorySize, Node (..),
                                               defaultRuntimeEstimate,
@@ -252,8 +253,9 @@ sumRecord
   -> TaskRecord ()
 sumRecord total largest memory runtime outputSize = MkTaskRecord
   { task                = ()
+  , taskWait            = noWait start
   , taskFetchTime       = 0
-  , taskStart           = UTCTime (fromGregorian 2026 1 1) 0
+  , taskStart           = start
     -- With a long wait, which must not count.
   , taskRequestTime     = runtime + 1000
   , taskTimeOnWorker    = Just runtime
@@ -271,6 +273,8 @@ sumRecord total largest memory runtime outputSize = MkTaskRecord
   , taskInputSummary    = Just (encodeSummary (MkTotalInputFileSize total))
   , taskProducerSummary = Just (encodeSummary (MkMaxInputFileSize largest))
   }
+  where
+    start = UTCTime (fromGregorian 2026 1 1) 0
 
 -- | The estimation of a 'SumKey' task whose two inputs have the given
 -- sizes, after statistics.

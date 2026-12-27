@@ -33,6 +33,7 @@ library
       Hyperion.Scheduler.RunTasks
       Hyperion.Scheduler.RunTasks.NodeStatus
       Hyperion.Scheduler.RunTasks.ProgressMap
+      Hyperion.Scheduler.RunTasks.QueuedTask
       Hyperion.Scheduler.RunTasks.RemoteRunTask
       Hyperion.Scheduler.RunTasks.Report
       Hyperion.Scheduler.RunTasks.Shared
@@ -54,6 +55,7 @@ library
       Hyperion.Scheduler.Task.WrappedTask
       Hyperion.Scheduler.TaskFiles
       Hyperion.Scheduler.TaskGraph
+      Hyperion.Scheduler.TaskWait
       Hyperion.Scheduler.TPrioQueue
       Hyperion.Scheduler.Types
       Hyperion.Scheduler.Util

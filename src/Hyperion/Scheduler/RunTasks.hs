@@ -77,6 +77,9 @@ import Hyperion.Scheduler.RunTasks.NodeStatus       (NodeStatus)
 import Hyperion.Scheduler.RunTasks.NodeStatus       qualified as NodeStatus
 import Hyperion.Scheduler.RunTasks.ProgressMap      (ProgressMap)
 import Hyperion.Scheduler.RunTasks.ProgressMap      qualified as ProgressMap
+import Hyperion.Scheduler.RunTasks.QueuedTask       (QueuedTask (..),
+                                                     finishWait, newQueuedTasks,
+                                                     recordShortages)
 import Hyperion.Scheduler.RunTasks.RemoteRunTask    (RemoteRunTaskResult (..),
                                                      remoteRunTask)
 import Hyperion.Scheduler.RunTasks.Report           (reportAfterRun,
@@ -90,7 +93,8 @@ import Hyperion.Scheduler.RunTasks.StallDetector    (StallDetector,
                                                      recordSettled,
                                                      recordStarted,
                                                      waitForStall)
-import Hyperion.Scheduler.RunTasks.TakeTask         (takeTask)
+import Hyperion.Scheduler.RunTasks.TakeTask         (LeftInQueue (..),
+                                                     takeTask)
 import Hyperion.Scheduler.RunTasks.TaskDistribution (CPUAllocation,
                                                      allocateCpusToTasks,
                                                      distributeInitialTasks)
@@ -121,6 +125,8 @@ import Hyperion.Scheduler.Task                      (EstimatedTask,
                                                      validateNodeLocalInputs)
 import Hyperion.Scheduler.TaskGraph                 (TaskGraph)
 import Hyperion.Scheduler.TaskGraph                 qualified as TaskGraph
+import Hyperion.Scheduler.TaskWait                  (Resource (..),
+                                                     TaskWait, noWait)
 import Hyperion.Scheduler.TPrioQueue                (TPrioQueue)
 import Hyperion.Scheduler.TPrioQueue                qualified as TPrioQueue
 import Hyperion.Scheduler.Types                     (Estimate (..),
@@ -143,6 +149,12 @@ import Hyperion.Scheduler.WorkerPool                (TWorker (workerId),
 type FilePathResolveMap = Map VirtualFilePath ClusterFilePath
 type FileSizeMap = Map VirtualFilePath FileSize
 
+-- | A task that a node took from the queue.
+data TakenTask a = MkTakenTask
+  { task :: EstimatedTask a
+  , wait :: TaskWait
+  }
+
 -- | Handle tasks for a single node. When the NodeStatus in
 -- 'nodeStatusVar' changes, dequeue as many tasks as will fit given
 -- memory and CPU constraints, and run them on the node, updating
@@ -160,7 +172,7 @@ runNodeLoop
   -> WorkerPool
   -> Shared IO NodeStatus
   -> StallDetector Node (EstimatedTask a)
-  -> TPrioQueue TaskPriority (EstimatedTask a)
+  -> TPrioQueue TaskPriority (QueuedTask (EstimatedTask a))
   -> TChangeNotifier
   -> Lock
   -> IORef Bool
@@ -201,7 +213,8 @@ runNodeLoop
           , localFileSizes
           )
 
-  runRemoteTasks initialAllocation
+  now <- liftIO getCurrentTime
+  runRemoteTasks $ fmap (, noWait now) initialAllocation
   forever getAndRunTasks
 
   where
@@ -218,7 +231,7 @@ runNodeLoop
     -- wait and retry when notified by taskQueueNotifier
     -- (i.e. when either other tasks have finished, or other nodes have taken things from the taskQueue).
     -- Finally, return that first element.
-    blockUntilNewTask :: Job (EstimatedTask a)
+    blockUntilNewTask :: Job (TakenTask a)
     blockUntilNewTask = runWithRetry taskQueueNotifier $ \numChanges -> do
       status <- liftIO $ readShared nodeStatusVar
       let
@@ -235,26 +248,39 @@ runNodeLoop
       pure $ either (const Nothing) Just result
 
     -- Take the first task of the taskQueue, if it fits in the given memory and
-    -- CPUs and its files fit on the local storage. Otherwise returns that first
-    -- task, 'Nothing' if the queue is empty.
+    -- CPUs and its files fit on the local storage. Otherwise records what it
+    -- does not fit in, and returns that first task, 'Nothing' if the queue is
+    -- empty.
     dequeueTask
       :: MemorySize -> NumCPUs
-      -> Job (Either (Maybe (EstimatedTask a)) (EstimatedTask a))
-    dequeueTask freeMem freeCpus = lift $
-      takeTask taskQueue taskQueueNotifier taskQueueLock lastRefusedVar fits $ \t -> do
-        (response, localFileSizes) <- reserveLocalTaskFiles t
-        case response of
-          ReserveSuccess -> pure True
-          ReserveLimitExceeded _ _ -> do
-            -- TODO: if all CPUs are free, shall we try to run the next task? Makes sense if it would help with cleanup.
-            -- TODO: if all CPUs on all nodes are free, we should definitely do something. Either take another task or throw error and exit.
-            Log.warn "Cannot dequeue task, waiting until more local storage space becomes available"
-              -- TODO: we print only one of the files to make logs more compact
-              (response, node.address, taskTag t, listToMaybe $ Map.toAscList localFileSizes)
-            pure False
-          _ -> Log.throwError $ "Failed to reserve space for task files: " ++ show (response, localFileSizes)
+      -> Job (Either (Maybe (EstimatedTask a)) (TakenTask a))
+    dequeueTask freeMem freeCpus = lift $ do
+      result <- takeTask taskQueue taskQueueNotifier taskQueueLock lastRefusedVar
+        (shortagesFor . (.task)) (reserveFiles . (.task))
+      case result of
+        Right queuedTask -> do
+          wait <- finishWait queuedTask
+          pure $ Right $ MkTakenTask queuedTask.task wait
+        Left Nothing -> pure $ Left Nothing
+        Left (Just (MkLeftInQueue queuedTask shortages)) -> do
+          recordShortages queuedTask shortages
+          pure $ Left $ Just queuedTask.task
       where
-        fits t = taskMemoryCapped node.memory t <= freeMem && taskMinThreads InProgressRun t <= freeCpus
+        shortagesFor t = Set.fromList $
+          [ Memory | taskMemoryCapped node.memory t > freeMem ] <>
+          [ Cpus   | taskMinThreads InProgressRun t > freeCpus ]
+        reserveFiles t = do
+          (response, localFileSizes) <- reserveLocalTaskFiles t
+          case response of
+            ReserveSuccess -> pure True
+            ReserveLimitExceeded _ _ -> do
+              -- TODO: if all CPUs are free, shall we try to run the next task? Makes sense if it would help with cleanup.
+              -- TODO: if all CPUs on all nodes are free, we should definitely do something. Either take another task or throw error and exit.
+              Log.warn "Cannot dequeue task, waiting until more local storage space becomes available"
+                -- TODO: we print only one of the files to make logs more compact
+                (response, node.address, taskTag t, listToMaybe $ Map.toAscList localFileSizes)
+              pure False
+            _ -> Log.throwError $ "Failed to reserve space for task files: " ++ show (response, localFileSizes)
 
     -- Grow newTasks by repeatedly dequeueing from the taskQueue until
     -- we have no more free cpus or memory. This operation is not
@@ -263,12 +289,12 @@ runNodeLoop
     -- potentially allow us to get even more tasks, so it is a good
     -- thing.
     getMoreTasks
-      :: NonEmpty (EstimatedTask a) -> Job (NonEmpty (EstimatedTask a))
+      :: NonEmpty (TakenTask a) -> Job (NonEmpty (TakenTask a))
     getMoreTasks newTasks = do
       status <- liftIO $ readShared nodeStatusVar
       let
-        freeMem  = node.memory - status.memoryInUse - sum (fmap (taskMemoryCapped node.memory) newTasks)
-        freeCpus = node.cpus   - status.cpusInUse   - sum (fmap (taskMinThreads InProgressRun) newTasks)
+        freeMem  = node.memory - status.memoryInUse - sum (fmap (taskMemoryCapped node.memory . (.task)) newTasks)
+        freeCpus = node.cpus   - status.cpusInUse   - sum (fmap (taskMinThreads InProgressRun . (.task)) newTasks)
       result <-
         if freeCpus > 0 then
           dequeueTask freeMem freeCpus
@@ -283,24 +309,24 @@ runNodeLoop
     -- Block until there are available CPUs and the first task in the
     -- queue can fit in memory. When those conditions are met, dequeue
     -- all the tasks that can fit on the available resources.
-    getNewTasks :: Job (NonEmpty (EstimatedTask a))
+    getNewTasks :: Job (NonEmpty (TakenTask a))
     getNewTasks = do
       newTask <- blockUntilNewTask
       getMoreTasks (NonEmpty.singleton newTask)
 
-    runRemoteTasks :: CPUAllocation (EstimatedTask a) -> Job ()
+    runRemoteTasks :: Map (EstimatedTask a) (NumCPUs, TaskWait) -> Job ()
     runRemoteTasks allocation = do
-      let allocList = Map.toList allocation
-      liftIO $ atomically $ recordStarted stallDetector (length allocList)
+      liftIO $ atomically $ recordStarted stallDetector (Map.size allocation)
       -- Add all the tasks to NodeStatus
       liftIO $ Shared.withWrite_ nodeStatusVar $
-        \s -> foldr NodeStatus.addTask s allocList
-      mapM_ (spawnLinkedLocalJob . remoteRunAndUpdateNodeStatus) allocList
+        \s -> foldr NodeStatus.addTask s $ Map.toList $ fmap fst allocation
+      forM_ (Map.toList allocation) $ \(task, (numCpus, wait)) ->
+        spawnLinkedLocalJob $ remoteRunAndUpdateNodeStatus wait (task, numCpus)
 
     -- Run a RemoteTask and update NodeStatus when the task is
     -- finished.
-    remoteRunAndUpdateNodeStatus :: (EstimatedTask a, NumCPUs) -> Job ()
-    remoteRunAndUpdateNodeStatus t@(task, numCpus) = withWorkersFromPool workerPool node.address numCpus $ \workers -> namingTheTaskIfItFails workers $ do
+    remoteRunAndUpdateNodeStatus :: TaskWait -> (EstimatedTask a, NumCPUs) -> Job ()
+    remoteRunAndUpdateNodeStatus wait t@(task, numCpus) = withWorkersFromPool workerPool node.address numCpus $ \workers -> namingTheTaskIfItFails workers $ do
       -- TODO:
       -- Resolve input/output file paths from taskInfo, using pathResolveMapVar. Put output files to Data.Bimap?
       let localVirtualPaths = Set.filter (isNodeLocal config) $ taskInputPaths task
@@ -348,8 +374,8 @@ runNodeLoop
       let firstWorker = listToMaybe workers
 
       selfPid <- lift getSelfPid
-      Log.debug "remoteRunTask (masterPid,workerId,tag,numCPUs,priority,outputPaths)"
-        (selfPid, workerCpuIdToString <$> (.workerId) <$> firstWorker, taskTag task, numCpus, taskQueue.elemPriority task, taskOutputPaths task)
+      Log.debug "remoteRunTask (masterPid,workerId,tag,numCPUs,outputPaths)"
+        (selfPid, workerCpuIdToString <$> (.workerId) <$> firstWorker, taskTag task, numCpus, taskOutputPaths task)
 
       start <- liftIO getCurrentTime
       res <- remoteRunTask firstWorker numCpus task
@@ -382,6 +408,7 @@ runNodeLoop
       notifyChangeM taskQueueNotifier
       liftIO $ writeQueue taskRecordQueue MkTaskRecord
         { task                = task
+        , taskWait            = wait
         , taskFetchTime       = fetchTime
         , taskStart           = start
         , taskRequestTime     = diffUTCTime end start
@@ -421,8 +448,10 @@ runNodeLoop
       status <- liftIO $ readShared nodeStatusVar
       let
         freeCpus = node.cpus - status.cpusInUse
-        allocation = allocateCpusToTasks InProgressRun freeCpus (NonEmpty.toList newTasks)
-      runRemoteTasks allocation
+        allocation = allocateCpusToTasks InProgressRun freeCpus $
+          map (.task) $ NonEmpty.toList newTasks
+        waits = Map.fromList [ (t.task, t.wait) | t <- NonEmpty.toList newTasks ]
+      runRemoteTasks $ Map.intersectionWith (,) allocation waits
 
 cleanupLoop :: Config -> FileService -> StallDetector Node a -> CleanupQueue -> Job ()
 cleanupLoop config fileService stallDetector cleanupQueue = lift go where
@@ -460,7 +489,7 @@ cleanupLoop config fileService stallDetector cleanupQueue = lift go where
 monitorProgressAndDeps
   :: IsTask a
   => Config
-  -> TPrioQueue TaskPriority a
+  -> TPrioQueue TaskPriority (QueuedTask a)
   -> TChangeNotifier
   -> Lock
   -> ConcurrentQueue a
@@ -523,7 +552,8 @@ monitorProgressAndDeps config taskQueue taskQueueNotifier taskQueueLock finished
             filesToCleanup = taskFilesToCleanup config finishedTask
             (cleanupDepCounts', pathsToCleanup) = runWriter $
               decrementCleanupCounts filesToCleanup cleanupDepCounts
-          withLock taskQueueLock $ liftIO $ atomically $ mapM_ (TPrioQueue.write taskQueue) newTasks
+          queuedTasks <- newQueuedTasks newTasks
+          withLock taskQueueLock $ liftIO $ atomically $ mapM_ (TPrioQueue.write taskQueue) queuedTasks
           writeQueue cleanupQueue $ Just pathsToCleanup
           notifyChangeM taskQueueNotifier
           lastReportTime' <- reportIfAfterInterval lastReportTime progressMap'
@@ -623,7 +653,7 @@ runTaskMap config deadline taskMap = do
       -- TODO: the third case could be handled via separate notifiers for each node.
       taskQueueNotifier <- liftIO newChangeNotifierIO
       stallDetector <- liftIO $ newStallDetector taskQueueNotifier (Map.keys initialAllocs)
-      taskQueue <- TPrioQueue.new getTaskPriority
+      taskQueue <- TPrioQueue.new $ getTaskPriority . (.task)
       -- Held to change the queue. A node whose last request for disk space was
       -- refused also holds it during the next one (see `takeTask`).
       taskQueueLock <- liftIO mkExclusiveLock
@@ -635,7 +665,8 @@ runTaskMap config deadline taskMap = do
       cleanupQueue <- newQueue
       -- NB: here we don't need taskQueueNotifier and taskQueueLock,
       -- since no one is accessing taskQueue yet.
-      liftIO $ atomically $ mapM_ (TPrioQueue.write taskQueue) moreIndependentTasks
+      queuedTasks <- newQueuedTasks moreIndependentTasks
+      liftIO $ atomically $ mapM_ (TPrioQueue.write taskQueue) queuedTasks
       nodeLoopMap
         :: Map Node
              (Shared IO NodeStatus, Async ())

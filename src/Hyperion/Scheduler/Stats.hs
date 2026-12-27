@@ -85,6 +85,7 @@ import Hyperion.Scheduler.StatKey     (EncodedSummary, FileStatKey,
                                        decodeSummary, unitSummary)
 import Hyperion.Scheduler.Task.IsTask (ResourceEstimates (..),
                                        TaskEstimation (..))
+import Hyperion.Scheduler.TaskWait    (TaskWait)
 import Hyperion.Scheduler.Types       (Estimate, FileSize (..), MemorySize (..),
                                        Node, NumCPUs)
 import Hyperion.Util.EncodeFile       (encodeJsonFileAtomic)
@@ -101,6 +102,9 @@ import System.File.OsPath             (readFile)
 -- | A record of task and information about when and how it ran
 data TaskRecord a = MkTaskRecord
   { task                :: a
+  , taskWait            :: TaskWait
+    -- ^ In the queue, until a node took the task. From then until 'taskStart' it
+    -- waited for its CPUs' workers, and for its input files ('taskFetchTime').
   , taskFetchTime       :: NominalDiffTime
     -- ^ How long it took to fetch the node-local input files from other nodes
     -- before 'taskStart', with the wait for other fetches. Zero for a task that

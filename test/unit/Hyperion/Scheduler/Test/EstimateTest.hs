@@ -55,6 +55,7 @@ import Hyperion.Scheduler.Task.TaskMap       (StatsCoverage (..), TaskMap,
                                               statsCoverage,
                                               underestimatedMemoryTags)
 import Hyperion.Scheduler.Task.WrappedTask   (WrappedTask, wrapTask)
+import Hyperion.Scheduler.TaskWait           (Resource (..), TaskWait (..))
 import Hyperion.Scheduler.Types              (Estimate (..), FileSize,
                                               MemorySize (..), Node (..),
                                               NumCPUs, defaultRuntimeEstimate,
@@ -158,6 +159,11 @@ estRecord
   :: String -> NumCPUs -> Maybe MemorySize -> FileSize -> TaskRecord EstTask
 estRecord name numCpus memory fileSize = MkTaskRecord
   { task                = task
+  , taskWait            = MkTaskWait
+      { queued    = UTCTime (fromGregorian 2025 12 31) 0
+      , taken     = UTCTime (fromGregorian 2025 12 31) 86390
+      , shortages = Map.fromList [(Memory, UTCTime (fromGregorian 2025 12 31) 80000)]
+      }
   , taskFetchTime       = 1
   , taskStart           = UTCTime (fromGregorian 2026 1 1) 0
   , taskRequestTime     = 100
