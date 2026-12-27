@@ -36,8 +36,9 @@ import Control.Exception                   (BlockedIndefinitelyOnMVar (..),
                                             fromException, handle, throwTo)
 import Control.Monad                       (when)
 import Control.Monad.Catch                 (bracket, catch, catchIf,
-                                            finally, mask, onException,
-                                            throwM, try)
+                                            finally, mask, mask_,
+                                            onException, throwM, try,
+                                            uninterruptibleMask_)
 import Control.Monad.IO.Class              (liftIO)
 import Control.Monad.Reader                (ask, asks, runReaderT)
 import Control.Monad.Trans                 (lift)
@@ -110,8 +111,10 @@ spawnLinkedLocalJob j = do
       runReaderT j jobEnv `catchExit` (\_ NoLongerNeeded -> pure ())
         `catch` \(e :: SomeException) -> do
           self <- getSelfPid
-          -- If the caller has ended, this does nothing.
-          liftIO $ throwTo callerThread $ MkLocalProcessFailed self $ show e
+          -- If the caller has ended, this does nothing. It must not be
+          -- interrupted: when two processes that this one started fail together,
+          -- the second failure would end this one before it has passed on the first.
+          uninterruptibleMask_ $ liftIO $ throwTo callerThread $ MkLocalProcessFailed self $ show e
 
 -- | Why 'endLinkedLocalJobs' ends a process.
 data NoLongerNeeded = NoLongerNeeded
@@ -120,9 +123,11 @@ data NoLongerNeeded = NoLongerNeeded
 
 -- | End processes that 'spawnLinkedLocalJob' started, and wait until they have
 -- ended. What they throw from now on is ignored: it would replace the error that
--- made the caller end them.
+-- made the caller end them. Another exception interrupts the wait: the processes
+-- still end, but may not have ended yet.
 endLinkedLocalJobs :: [ProcessId] -> Process ()
-endLinkedLocalJobs pids = do
+endLinkedLocalJobs pids = mask_ $ do
+  -- Masked, so that an exception arrives only during the wait, where it is looked at.
   mapM_ (`exit` NoLongerNeeded) pids
   waitForAll
   where
@@ -315,8 +320,7 @@ killAndWait pid = do
   kill pid "no longer needed"
   waitUntilEnded pid
 
--- | Wait until the process has ended. ('Async.wait' after 'Async.cancel' does
--- not: it returns when the process has been told to end.)
+-- | Wait until the process has ended.
 waitUntilEnded :: ProcessId -> Process ()
 waitUntilEnded pid = do
   ref <- monitor pid

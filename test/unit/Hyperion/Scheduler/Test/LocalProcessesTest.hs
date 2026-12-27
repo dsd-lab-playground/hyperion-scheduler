@@ -7,9 +7,10 @@
 -- another node leaves no connection behind.
 module Hyperion.Scheduler.Test.LocalProcessesTest (runTest) where
 
-import Control.Concurrent                         (threadDelay)
+import Control.Concurrent                         (setNumCapabilities,
+                                                   threadDelay)
 import Control.Concurrent.MVar                    (newEmptyMVar, putMVar,
-                                                   takeMVar)
+                                                   readMVar, takeMVar)
 import Control.Distributed.Process                (Process, SendPort,
                                                    getProcessInfo, getSelfPid,
                                                    liftIO, newChan, receiveChan,
@@ -20,7 +21,8 @@ import Control.Distributed.Process.Node           (forkProcess, initRemoteTable,
                                                    newLocalNode, runProcess)
 import Control.Exception                          (AssertionFailed (..),
                                                    ErrorCall (..), throwIO)
-import Control.Monad                              (forM_, replicateM, unless)
+import Control.Monad                              (forM_, replicateM,
+                                                   replicateM_, unless)
 import Control.Monad.Catch                        (finally, try)
 import Control.Monad.Reader                       (lift)
 import Data.Accessor                              ((^.))
@@ -51,6 +53,19 @@ failureOfLinkedJob :: Job (Either LocalProcessFailed ())
 failureOfLinkedJob = try $ do
   linked <- spawnLinkedLocalJob $ liftIO $ throwIO $ ErrorCall "the task failed"
   lift $ waitUntilEnded linked
+
+-- | The error that reaches the one who started a process, when many processes
+-- that this process has started fail at the same time.
+failureOfManyTogether :: Job (Either LocalProcessFailed ())
+failureOfManyTogether = try $ do
+  parent <- spawnLinkedLocalJob $ do
+    startVar <- liftIO newEmptyMVar
+    replicateM_ 16 $ spawnLinkedLocalJob $ liftIO $ do
+      readMVar startVar
+      throwIO $ ErrorCall "the task failed"
+    liftIO $ putMVar startVar ()
+    liftIO $ threadDelay 60_000_000
+  lift $ waitUntilEnded parent
 
 -- | Whether 'endLinkedLocalJobs' ends a process, and the one who started it goes
 -- on without an exception, though the process fails while it ends.
@@ -107,17 +122,22 @@ connectionsAfterSending sendOn = do
 
 runTest :: IO ()
 runTest = do
+  -- With one, processes that fail together hardly ever get in each other's way.
+  setNumCapabilities 2
   jobs <- timeout 30_000_000 $ runJobLocal' $ do
     -- Many times: a failure that comes after the end of its process would be
     -- lost only now and then.
     failures <- replicateM 200 failureOfLinkedJob
+    failuresOfMany <- replicateM 100 failureOfManyTogether
     waitForLinkedJobToEnd
-    ended <- endsLinkedJob
-    pure (failures, ended)
+    ended <- and <$> replicateM 100 endsLinkedJob
+    pure (failures, failuresOfMany, ended)
   case jobs of
-    Just (failures, ended) -> do
+    Just (failures, failuresOfMany, ended) -> do
       expect "the error of a linked job reaches the one who waits for its end" $
         all isTaskFailure failures
+      expect "a failure is passed on when many come at once" $
+        all isTaskFailure failuresOfMany
       expect "a linked job that is ended is not a failure" ended
     Nothing -> throwIO $ AssertionFailed
       "FAILED: a linked job ends with the one who started it, and its error arrives"
