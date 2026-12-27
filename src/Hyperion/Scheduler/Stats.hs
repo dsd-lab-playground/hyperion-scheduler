@@ -98,6 +98,10 @@ import System.File.OsPath             (readFile)
 (^) :: Num a => a -> Int -> a
 (^) = (Prelude.^)
 
+-- Every type that a file of records or statistics is made of has 'ToJSON' by way
+-- of 'Generically'. It writes the text directly, where an instance derived with
+-- 'DeriveAnyClass' first builds an 'Aeson.Value' of all of it.
+
 -- | A record of task and information about when and how it ran
 data TaskRecord a = MkTaskRecord
   { task                :: a
@@ -133,7 +137,9 @@ data TaskRecord a = MkTaskRecord
     -- ^ The producer summary, from the sizes of the input files when the task
     -- ran: what the sizes of the output files are estimated from. 'Nothing'
     -- if no output file has a file stat key.
-  } deriving (Eq, Ord, Show, Generic, ToJSON, FromJSON, Functor)
+  }
+  deriving (Eq, Ord, Show, Generic, FromJSON, Functor)
+  deriving ToJSON via Generically (TaskRecord a)
 
 -- | What the scheduler predicted for a task, recorded next to what the task
 -- actually used, so the predictions can be judged after the run.
@@ -146,7 +152,9 @@ data ScheduledEstimates = MkScheduledEstimates
   , runtime :: Estimate NominalDiffTime
     -- ^ At the 'NumCPUs' the task was given, so it pairs with
     -- 'taskTimeOnWorker'.
-  } deriving (Eq, Ord, Show, Generic, ToJSON, FromJSON)
+  }
+  deriving (Eq, Ord, Show, Generic, FromJSON)
+  deriving ToJSON via Generically ScheduledEstimates
 
 -- | The sizes of a task's output files with one file stat key. The two are kept
 -- together because the keys take most of the space in a file of records: a task
@@ -156,7 +164,9 @@ data OutputFileSizes = MkOutputFileSizes
     -- ^ Of each of the files: those that share a key are estimated alike.
   , measured  :: [FileSize]
     -- ^ Of those files whose size could be measured.
-  } deriving (Eq, Ord, Show, Generic, ToJSON, FromJSON)
+  }
+  deriving (Eq, Ord, Show, Generic, FromJSON)
+  deriving ToJSON via Generically OutputFileSizes
 
 -- | The estimates a task was scheduled on, as of the given CPU allocation,
 -- from its final estimation. The runtime is evaluated from the very curve the
@@ -279,7 +289,9 @@ data Trials a = MkTrials
   , max       :: a
   , variance  :: Double -- ^ biased variance, i.e. <x^2> - <x>^2
   , numTrials :: Int
-  } deriving (Eq, Ord, Show, Generic, ToJSON, FromJSON, NFData)
+  }
+  deriving (Eq, Ord, Show, Generic, FromJSON, NFData)
+  deriving ToJSON via Generically (Trials a)
 
 singleTrial :: Real a => a -> Trials a
 singleTrial x = MkTrials (realToFrac x) x x 0 1
@@ -307,8 +319,8 @@ data TaskResources a = MkTaskResources
   { runtime :: a
   , memory  :: a
   }
-  deriving (Eq, Ord, Show, Generic, FromJSON, ToJSON, NFData, Functor)
-  deriving (Semigroup, Monoid) via (Generically (TaskResources a))
+  deriving (Eq, Ord, Show, Generic, FromJSON, NFData, Functor)
+  deriving (Semigroup, Monoid, ToJSON) via (Generically (TaskResources a))
 
 newtype TaskResourceMap = MkTaskResourceMap (Map NumCPUs (TaskResources (Maybe (Trials Double))))
   deriving stock (Eq, Ord, Show)
@@ -524,8 +536,8 @@ newtype FileStats =
     via (MonoidalMap FileStatKey (MonoidalMap EncodedSummary (Trials FileSize)))
 
 data TaskAndFileStats = MkTaskAndFileStats TaskStats FileStats
-  deriving (Eq, Ord, Show, Generic, FromJSON, ToJSON, NFData)
-  deriving (Semigroup, Monoid) via Generically TaskAndFileStats
+  deriving (Eq, Ord, Show, Generic, FromJSON, NFData)
+  deriving (Semigroup, Monoid, ToJSON) via Generically TaskAndFileStats
 
 -- | The recorded sizes of files with the given stat key, by the producer
 -- input summary.

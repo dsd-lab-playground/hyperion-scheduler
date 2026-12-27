@@ -1,6 +1,7 @@
 {-# LANGUAGE AllowAmbiguousTypes        #-}
 {-# LANGUAGE DeriveAnyClass             #-}
 {-# LANGUAGE DerivingStrategies         #-}
+{-# LANGUAGE DerivingVia                #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE OverloadedRecordDot        #-}
 {-# LANGUAGE OverloadedStrings          #-}
@@ -13,13 +14,13 @@
 module Hyperion.Scheduler.Types where
 
 import Control.DeepSeq    (NFData)
-import Data.Aeson         (FromJSON (..), ToJSON (..), (.:), (.=))
+import Data.Aeson         (FromJSON (..), KeyValue, ToJSON (..), (.:), (.=))
 import Data.Aeson         qualified as Aeson
 import Data.Binary        (Binary)
 import Data.List.NonEmpty qualified as NonEmpty
 import Data.Text          (Text)
 import Data.Time.Clock    (NominalDiffTime)
-import GHC.Generics       (Generic)
+import GHC.Generics       (Generic, Generically (..))
 import Hyperion           (WorkerAddr (..))
 import Hyperion           qualified as Hyp
 import Hyperion.OsPath    (OsPath)
@@ -36,7 +37,9 @@ data Node = MkNode
   , localStoragePath :: OsPath   -- ^ Path to node-local storage. TODO: use Maybe OsPath?
   , localStorageSize :: FileSize   -- ^ Size of local storage on the node.
   , address          :: WorkerAddr -- ^ Address of the node
-  } deriving (Eq, Ord, Show, Generic, Binary, ToJSON, FromJSON)
+  }
+  deriving (Eq, Ord, Show, Generic, Binary, FromJSON)
+  deriving ToJSON via Generically Node
 
 -- FileSize
 
@@ -154,20 +157,24 @@ instance FromJSON a => FromJSON (Estimate a) where
       _                   -> fail $ "Unknown estimate source: " <> show source
 
 instance ToJSON a => ToJSON (Estimate a) where
-  toJSON e = Aeson.object $
-    [ "scheduling" .= schedulingEstimate e
-    , "model"      .= modelEstimate e
-    , "source"     .= sourceName
-    ] <> correction
-    where
-      sourceName :: Text
-      sourceName = case e of
-        EstimatedByTask _      -> "EstimatedByTask"
-        MeasuredFromStats _ _  -> "MeasuredFromStats"
-        CorrectedByStats _ _ _ -> "CorrectedByStats"
-      correction = case e of
-        CorrectedByStats factor _ _ -> [ "correction" .= factor ]
-        _                           -> []
+  toJSON     = Aeson.object . estimateFields
+  toEncoding = Aeson.pairs . mconcat . estimateFields
+
+estimateFields :: (ToJSON a, KeyValue e field) => Estimate a -> [field]
+estimateFields e =
+  [ "scheduling" .= schedulingEstimate e
+  , "model"      .= modelEstimate e
+  , "source"     .= sourceName
+  ] <> correction
+  where
+    sourceName :: Text
+    sourceName = case e of
+      EstimatedByTask _      -> "EstimatedByTask"
+      MeasuredFromStats _ _  -> "MeasuredFromStats"
+      CorrectedByStats _ _ _ -> "CorrectedByStats"
+    correction = case e of
+      CorrectedByStats factor _ _ -> [ "correction" .= factor ]
+      _                           -> []
 
 -- Helper function for FileSize and MemorySize
 prettyShowBytes :: KilobyteSize -> Bytes -> String
