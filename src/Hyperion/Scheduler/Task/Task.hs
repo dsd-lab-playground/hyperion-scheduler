@@ -34,6 +34,7 @@ import Control.Monad.IO.Class              (MonadIO, liftIO)
 import Data.Aeson                          (ToJSON (..), object, (.=))
 import Data.Binary                         (Binary (..))
 import Data.BinaryHash                     (hashUntyped)
+import Data.ByteString                     (ByteString)
 import Data.Data                           (Proxy (..))
 import Data.Foldable.Extra                 (allM, traverse_)
 import Data.Functor                        (($>), (<&>))
@@ -220,6 +221,12 @@ class ( All Eq (DepKeys k)
       , ToJSON (TaskConfig k)
       , IsStatKey (StatKeyOf k)
       ) => TaskKey k where
+
+  -- | For a fixed prefix unequal keys must have distinct hashes, so an
+  -- instance must cover every field of the key and include the prefix.
+  -- The prefix identifies the task type, resolver and config.
+  taskKeyHash :: ByteString -> k -> ByteString
+  taskKeyHash prefix key = hashUntyped (prefix, key)
 
   type OutKey k :: Type
   type OutKey k = k
@@ -674,7 +681,7 @@ instance {-# OVERLAPPABLE #-}
       -- be large: they are hashed once.
       shared = hashUntyped
         (typeRepFingerprint (typeRep (Proxy @(Task r k))), resolver, toConfig cfg :: TaskConfig k)
-      wrap t = wrapTaskWithHash (hashUntyped (shared, t.key)) t
+      wrap t = wrapTaskWithHash (taskKeyHash shared t.key) t
 
 
 data ListTaskKey k = MkListTaskKey
@@ -691,6 +698,10 @@ listTaskKey = MkListTaskKey $ defaultTaskTagForType @(ListTaskKey k)
 type instance DepKeys (ListTaskKey k) = '[k]
 instance (Ord k, TaskKey k, ToFileStatKey k) => TaskKey (ListTaskKey k) where
   type OutKey (ListTaskKey k) = Void
+
+  -- Let the children reuse their own content hashes, retaining order and repeats.
+  taskKeyHash prefix (MkListTaskKey label children) =
+    hashUntyped (prefix, label, map (taskKeyHash prefix) children)
 
   -- A pure grouping node: it performs no computation, so it is never scheduled
   -- by estimate and has nothing to record. That is the default 'StatKeyOf'

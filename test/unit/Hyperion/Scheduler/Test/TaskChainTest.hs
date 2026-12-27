@@ -25,9 +25,10 @@ import Data.Set                            (Set)
 import Data.Set                            qualified as Set
 import Data.Void                           (Void)
 import Hyperion                            (Dict (..), Static (..))
+import Hyperion.Scheduler.StatKey          (ToFileStatKey)
 import Hyperion.Scheduler.Task.HasConfig   (HasConfig (..))
-import Hyperion.Scheduler.Task.Task        (DepKeys, TaskKey (..),
-                                            TaskKind (..))
+import Hyperion.Scheduler.Task.Task        (DepKeys, ListTaskKey (..),
+                                            TaskKey (..), TaskKind (..))
 import Hyperion.Scheduler.Task.TaskLink    (HasTaskChain (..), TaskChain (..),
                                             TaskLink (..), emptyTaskChain,
                                             toTaskEdges)
@@ -140,6 +141,8 @@ instance HasConfig Precision Precision where
 type instance DepKeys FirstKey = '[]
 type instance DepKeys SecondKey = '[]
 
+instance ToFileStatKey FirstKey
+
 instance TaskKey FirstKey where
   type OutKey FirstKey = Void
   type TaskConfig FirstKey = Precision
@@ -180,6 +183,15 @@ runTest = do
     and [ fst found == fst wanted | (found, wanted) <- walks ]
   check "toTaskEdges looks up what it reaches, and nothing else" $
     and [ snd found == snd wanted | (found, wanted) <- walks ]
+
+  let a = MkFirstKey 1
+      b = MkFirstKey 2
+      named = MkListTaskKey (Just "parts")
+      lists = [named [a, b], named [b, a], named [a, b, b], named [a],
+               MkListTaskKey Nothing [a, b], named [a, a]]
+  check "a list hash distinguishes its tag, order, repetitions, keys and prefix" $
+    Set.size (Set.fromList [taskKeyHash prefix k | k <- lists, prefix <- ["x", "y"]])
+      == 2 * length lists
 
   let task = chainTask (MkResolver 1) (MkPrecision 1) (MkFirstKey 1)
   check "tasks with equal contents are the same" $
