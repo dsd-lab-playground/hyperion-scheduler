@@ -35,7 +35,8 @@ import Control.Exception                   (BlockedIndefinitelyOnMVar (..),
                                             fromException, handle, throwTo)
 import Control.Monad                       (void, when)
 import Control.Monad.Catch                 (bracket, catch, finally, mask,
-                                            onException, throwM, try)
+                                            onException, throwM, try,
+                                            uninterruptibleMask_)
 import Control.Monad.IO.Class              (liftIO)
 import Control.Monad.Reader                (ask, asks, runReaderT)
 import Control.Monad.Trans                 (lift)
@@ -111,8 +112,10 @@ spawnLinkedLocalJob j = do
     lift $ link caller
     j `catch` \(e :: SomeException) -> do
       self <- lift getSelfPid
-      -- If the caller has ended, this does nothing.
-      liftIO $ throwTo callerThread $ MkLocalProcessFailed self $ show e
+      -- If the caller has ended, this does nothing. It must not be interrupted: when
+      -- two processes that this one started fail together, the second failure would
+      -- end this one before it has passed on the first.
+      uninterruptibleMask_ $ liftIO $ throwTo callerThread $ MkLocalProcessFailed self $ show e
 
 -- | Thrown to the action of 'runUntil' to stop it.
 data RunUntilStopped = RunUntilStopped
