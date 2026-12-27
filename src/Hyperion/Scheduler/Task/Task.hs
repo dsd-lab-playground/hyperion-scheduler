@@ -18,13 +18,13 @@
 
 module Hyperion.Scheduler.Task.Task where
 
-import Bootstrap.Build                     (All, FList, FetchConfig (..),
-                                            Fetches (..), FetchesAll,
-                                            HasForce (..), Keys, KnownKeyVals,
-                                            KnownLength (..), Length (..),
-                                            MultiList, Variant (..),
-                                            getDependencies, headF,
-                                            runFetchTAll,
+import Bootstrap.Build                     (All, FList ((:::)),
+                                            FetchConfig (..), Fetches (..),
+                                            FetchesAll, HasForce (..), Keys,
+                                            KnownKeyVals, KnownLength (..),
+                                            Length (..), MultiList,
+                                            Variant (..), getDependencies,
+                                            headF, runFetchTAll,
                                             runMemoFetchTWithDependencies,
                                             setsFromLists, tailF, toVariants,
                                             vAll)
@@ -488,8 +488,12 @@ runComputeValueM deps action resolver = case valueKeyValsDict @(DepKeys k) of
     valueFetchConfig (knownLength @(DepKeys k)) resolver
 
 outAndDependencies :: forall k . TaskKey k => TaskConfig k -> k -> FList Set (OutAndDepKeys k)
-outAndDependencies cfg key =
-  case keysAreKeysDict @(OutAndDepKeys k) of
+outAndDependencies cfg key = case taskKind @k of
+  -- 'computeAndSaveValue' writes this key and fetches exactly this list.
+  -- Return them directly so checking the output need not enumerate inputs.
+  ComputeValueTask ->
+    Set.singleton key ::: setsFromLists (computeValueDependencyList 1 cfg key)
+  _ -> case keysAreKeysDict @(OutAndDepKeys k) of
     Dict -> case withPathsKnownKeyValsDict (Proxy @(OutAndDepKeys k)) of
       Dict -> setsFromLists $ getDependencies (Proxy @(OutAndDepsWithPaths k)) fetchAction
   where
