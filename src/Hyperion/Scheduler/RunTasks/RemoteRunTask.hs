@@ -18,6 +18,7 @@ import Data.Map.Strict                (Map)
 import Data.Map.Strict                qualified as Map
 import Data.Set                       (Set)
 import Data.Set                       qualified as Set
+import Data.Time.Clock                (NominalDiffTime)
 import GHC.Generics                   (Generic)
 import Hyperion                       (Dict (..), Job, Static (..), cAp, cPure,
                                        setTaskCpus)
@@ -25,43 +26,50 @@ import Hyperion.Log                   qualified as Log
 import Hyperion.Scheduler.FilePath    (VirtualFilePath (VirtualFilePath))
 import Hyperion.Scheduler.Task.IsTask (IsTask (..), taskOutputPaths)
 import Hyperion.Scheduler.Types       (FileSize (..), MemorySize (..), NumCPUs)
+import Hyperion.Scheduler.Util        (measureRealTime)
 import Hyperion.Scheduler.WorkerPool  (TWorker, remoteRunOnNewWorker)
 import Hyperion.Util                  (peakResidentSetSizeSelfOrChildren)
 import System.Directory.OsPath        (getFileSize)
 
 data RemoteRunTaskResult = MkRemoteRunTaskResult
-  { remoteTaskMemory    :: Maybe MemorySize
-  , remoteTaskFileSizes :: Map VirtualFilePath FileSize
+  { remoteTaskMemory       :: Maybe MemorySize
+  , remoteTaskTimeOnWorker :: Maybe NominalDiffTime
+  , remoteTaskFileSizes    :: Map VirtualFilePath FileSize
   }
   deriving (Generic, Binary, Show)
 
 instance Static (Binary Hyperion.Scheduler.RunTasks.RemoteRunTask.RemoteRunTaskResult) where
   closureDict = static Dict
 
+-- | The result of a task that runs no computation.
 emptyRemoteRunTaskResult :: RemoteRunTaskResult
-emptyRemoteRunTaskResult = MkRemoteRunTaskResult { remoteTaskMemory = Nothing, remoteTaskFileSizes = Map.empty }
+emptyRemoteRunTaskResult = MkRemoteRunTaskResult
+  { remoteTaskMemory       = Nothing
+  , remoteTaskTimeOnWorker = Nothing
+  , remoteTaskFileSizes    = Map.empty
+  }
 
-afterReturnMemoryM :: MonadIO m => m () -> m MemorySize
-afterReturnMemoryM go = do
-  go
-  fromKilobytes <$> liftIO peakResidentSetSizeSelfOrChildren
-  where
-    fromKilobytes k = MemorySize $ 1024 * fromIntegral k
-
-afterReturnRemoteRunTaskResultM
+-- | Run the task on its worker, and return what it used and the sizes of its
+-- output files.
+runAndMeasure
   :: MonadIO m
   => Set VirtualFilePath
   -> m ()
   -> m RemoteRunTaskResult
-afterReturnRemoteRunTaskResultM files go = do
-  mem <- afterReturnMemoryM go
+runAndMeasure files go = do
+  (time, ()) <- measureRealTime go
+  peakKilobytes <- liftIO peakResidentSetSizeSelfOrChildren
   let
-    getFileSize' (VirtualFilePath p) = liftIO $ getFileSize p
+    getSize (VirtualFilePath p) = liftIO $ getFileSize p
     pathAndSize p = do
-      size <- getFileSize' p
+      size <- getSize p
       return (p, fromIntegral size)
   fileSizes <- Map.fromList <$> mapM pathAndSize (Set.toList files)
-  return $ MkRemoteRunTaskResult { remoteTaskMemory = Just mem, remoteTaskFileSizes = fileSizes }
+  return $ MkRemoteRunTaskResult
+    { remoteTaskMemory       = Just $ MemorySize $ 1024 * fromIntegral peakKilobytes
+    , remoteTaskTimeOnWorker = Just time
+    , remoteTaskFileSizes    = fileSizes
+    }
 
 remoteRunTask :: IsTask a => Maybe TWorker -> NumCPUs -> a -> Job RemoteRunTaskResult
 remoteRunTask mWorker numCpus task = case taskClosure task of
@@ -77,7 +85,7 @@ remoteRunTask mWorker numCpus task = case taskClosure task of
       -- TODO: is setTaskCpus really needed?
       local (setTaskCpus numCpus) $
         remoteRunOnNewWorker w $
-        static afterReturnRemoteRunTaskResultM
+        static runAndMeasure
         -- TODO: measure input file sizes too?
         `cAp` cPure (taskOutputPaths task)
         `cAp` getClosure numCpus

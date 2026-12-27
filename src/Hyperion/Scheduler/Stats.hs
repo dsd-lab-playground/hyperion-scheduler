@@ -100,8 +100,17 @@ import System.File.OsPath             (readFile)
 -- | A record of task and information about when and how it ran
 data TaskRecord a = MkTaskRecord
   { task                :: a
+  , taskFetchTime       :: NominalDiffTime
+    -- ^ How long it took to fetch the node-local input files from other nodes
+    -- before 'taskStart', with the wait for other fetches. Zero for a task that
+    -- has no node-local inputs.
   , taskStart           :: UTCTime
+    -- ^ When the master sent the task off.
   , taskRuntime         :: NominalDiffTime
+    -- ^ From 'taskStart' until the master had the result: also the wait for a
+    -- worker process, and the messages.
+  , taskTimeOnWorker    :: Maybe NominalDiffTime
+    -- ^ How long the task itself ran. 'Nothing' if it runs no computation.
   , taskMemory          :: Maybe MemorySize
   , taskNode            :: Node
   , taskNumCPUs         :: NumCPUs

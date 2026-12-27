@@ -120,8 +120,9 @@ second pass is scheduled from the statistics the first one recorded, and the
 test fails if a task with a stat key did not use them. Next to the two
 directories:
 
-- `task_records.json` — one record per task of the first pass (start time,
-  runtime, memory, node, CPUs, output file sizes, the estimates and their
-  sources, the stat key and the input summaries)
+- `task_records.json` — one record per task of the first pass (start time, the
+  time from the request to its result, the time the task itself ran, the time to
+  fetch its inputs, memory, node, CPUs, output file sizes, the estimates and
+  their sources, the stat key and the input summaries)
 - `task_stats.json` — the same, aggregated by stat key and input summary
 - `task_records_from_stats.json` — the records of the second pass

@@ -24,7 +24,7 @@ import Control.Distributed.Process.Async            (Async)
 import Control.Distributed.Process.Async            qualified as Async
 import Control.Exception                            (ErrorCall, evaluate)
 import Control.Monad                                (foldM, forM_, forever,
-                                                     unless, void, when)
+                                                     unless, void)
 import Control.Monad.Catch                          (Handler (..), catch,
                                                      catches, finally,
                                                      onException, throwM)
@@ -128,6 +128,7 @@ import Hyperion.Scheduler.Types                     (Estimate (..),
                                                      MemorySize (..), Node (..),
                                                      NumCPUs,
                                                      schedulingEstimate)
+import Hyperion.Scheduler.Util                      (measureRealTime)
 import Hyperion.Scheduler.WorkerPool                (TWorker (workerId),
                                                      WorkerPool,
                                                      toReusableWorker,
@@ -335,7 +336,7 @@ runNodeLoop
       -- TODO: each ReusableWorker writes to its own log file,
       -- but it is currently used only in NodeLocalFileManager and does not print anything.
       -- Shall we redirect all logs to a single file?
-      _ <- when (not $ Set.null localInputPaths) $ do
+      (fetchTime, ()) <- measureRealTime $ unless (Set.null localInputPaths) $ do
         reusableWorkers <- mapM toReusableWorker workers
         fetchResponse <- lift $ fetchFilesToNode fileService localInputPaths node.address reusableWorkers
         lift $ checkFetchResponse fetchResponse
@@ -381,8 +382,10 @@ runNodeLoop
       notifyChangeM taskQueueNotifier
       liftIO $ writeQueue taskRecordQueue MkTaskRecord
         { task        = task
+        , taskFetchTime = fetchTime
         , taskStart   = start
         , taskRuntime = diffUTCTime end start
+        , taskTimeOnWorker = res.remoteTaskTimeOnWorker
         , taskMemory  = res.remoteTaskMemory
         , taskNode    = node
         , taskNumCPUs = numCpus
