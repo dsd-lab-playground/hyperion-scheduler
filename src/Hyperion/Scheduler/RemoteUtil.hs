@@ -97,7 +97,7 @@ asyncLinkedLocalJob j = do
   lift $ asyncLinked $ task $ runReaderT j jobEnv
 
 -- | Run the Job in a new local process, and return at once. The process ends if
--- the caller does. If the Job fails, 'AsyncFailedException' is thrown to the
+-- the caller does. If the Job fails, 'LocalProcessFailed' is thrown to the
 -- caller.
 --
 -- 'asyncLinkedLocalJob' instead returns only after the new process has begun
@@ -112,7 +112,7 @@ spawnLinkedLocalJob j = do
     j `catch` \(e :: SomeException) -> do
       self <- lift getSelfPid
       -- If the caller has ended, this does nothing.
-      liftIO $ throwTo callerThread $ AsyncFailedException self $ show e
+      liftIO $ throwTo callerThread $ MkLocalProcessFailed self $ show e
 
 -- | Thrown to the action of 'runUntil' to stop it.
 data RunUntilStopped = RunUntilStopped
@@ -155,7 +155,9 @@ runUntil deadline action = do
         | otherwise                               -> throwM e
       Nothing -> pure Nothing
 
-data AsyncFailedException= AsyncFailedException !ProcessId !String
+-- | A local process failed: thrown to the one who started it, with the process and
+-- its error.
+data LocalProcessFailed = MkLocalProcessFailed !ProcessId !String
   deriving (Show, Exception)
 
 throwOnAsyncFailed :: (Show a) => Async a -> Process ()
@@ -167,7 +169,7 @@ throwOnAsyncFailed asyncHandle = do
     case result of
       AsyncDone _    -> return ()
       AsyncCancelled -> return ()
-      _              -> liftIO $ throwTo tid $ AsyncFailedException asyncPid $ show result
+      _              -> liftIO $ throwTo tid $ MkLocalProcessFailed asyncPid $ show result
   return ()
 
 toSerializableDict :: Typeable a => Closure (Dict (Serializable a) -> SerializableDict a)

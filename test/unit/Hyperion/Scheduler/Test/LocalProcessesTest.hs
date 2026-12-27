@@ -27,7 +27,7 @@ import Data.List                                  (isInfixOf)
 import Data.Map.Strict                            qualified as Map
 import Hyperion                                   (Job)
 import Hyperion.Job                               (runJobLocal')
-import Hyperion.Scheduler.RemoteUtil              (AsyncFailedException (..),
+import Hyperion.Scheduler.RemoteUtil              (LocalProcessFailed (..),
                                                    sendChanAndDisconnect,
                                                    spawnLinkedLocalJob,
                                                    spawnLocalJob,
@@ -44,7 +44,7 @@ expect label cond = do
 
 -- | The error of a process that was started with 'spawnLinkedLocalJob', as the
 -- one who started it gets it.
-failureOfLinkedJob :: Job (Either AsyncFailedException ())
+failureOfLinkedJob :: Job (Either LocalProcessFailed ())
 failureOfLinkedJob = try $ do
   spawnLinkedLocalJob $ liftIO $ throwIO $ ErrorCall "the task failed"
   liftIO $ threadDelay 60_000_000
@@ -97,7 +97,7 @@ runTest = do
     waitForLinkedJobToEnd
     pure failure
   case jobs of
-    Just (Left (AsyncFailedException _ message)) ->
+    Just (Left (MkLocalProcessFailed _ message)) ->
       expect "the error of a linked job is thrown to the one who started it" $
         "the task failed" `isInfixOf` message
     Just (Right ()) -> throwIO $ AssertionFailed "FAILED: the error of a linked job was lost"

@@ -67,7 +67,7 @@ import Hyperion.Scheduler.FileService               (FileService, Response (..),
                                                      registerFilesOnNode,
                                                      reserveFilesOnNode,
                                                      withFileService)
-import Hyperion.Scheduler.RemoteUtil                (AsyncFailedException (..),
+import Hyperion.Scheduler.RemoteUtil                (LocalProcessFailed (..),
                                                      asyncLinkedLocalJob,
                                                      getJobNodes, runUntil,
                                                      spawnLinkedLocalJob,
@@ -655,7 +655,7 @@ runTaskMap config deadline taskMap = do
             --   ERROR: killed-by=pid://exp-9-55.expanse.sdsc.edu:41403:0:26,reason=cancel
             -- Thus we choose catch only certain popular exception types.
             -- (Exception type for `kill` is not exposed, so we cannot ignore `kill` and catch everything else.)
-            -- For example, AsyncFailedException is thrown when a remote task throws exception.
+            -- For example, LocalProcessFailed is thrown when a remote task throws exception.
             -- TODO: what other exceptions should we catch?
             -- TODO: implement graceful exit for runNodeLoop.
             runNodeLoop
@@ -676,7 +676,7 @@ runTaskMap config deadline taskMap = do
               alloc
               `catches`
                 [ Handler (Log.throw @_ @IOError)
-                , Handler (Log.throw  @_ @AsyncFailedException)
+                , Handler (Log.throw  @_ @LocalProcessFailed)
                 , Handler (Log.throw  @_ @RemoteError)
                 ]
           lift $ throwOnAsyncFailed loopHandle
