@@ -16,6 +16,7 @@ import Control.Monad                         (unless)
 import Data.Aeson                            (FromJSON, ToJSON)
 import Data.Aeson                            qualified as Aeson
 import Data.Binary                           (Binary)
+import Data.List                             (sort)
 import Data.List.NonEmpty                    qualified as NonEmpty
 import Data.Map.Strict                       qualified as Map
 import Data.Set                              qualified as Set
@@ -31,6 +32,7 @@ import Hyperion.Scheduler.StatKey            (IsFileStatKey (..),
                                               encodeFileStatKey, encodeStatKey,
                                               unitSummary, withSize)
 import Hyperion.Scheduler.Stats              (Accuracy (..),
+                                              OutputFileSizes (..),
                                               ScheduledEstimates (..),
                                               TaskAndFileStats, TaskRecord (..),
                                               Trials (..), accuracyBy,
@@ -163,16 +165,17 @@ estRecord name numCpus memory fileSize = MkTaskRecord
   , taskMemory          = memory
   , taskNode            = testNode
   , taskNumCPUs         = numCpus
-  , taskFileSizes       = Map.singleton fileStatKey (NonEmpty.singleton fileSize)
-  , taskEstimates       =
-      taskEstimatesAt numCpus (taskEstimation (estimated mempty task))
+  , taskEstimates       = taskEstimatesAt numCpus (taskEstimation scheduledTask)
+  , taskOutputFiles     = outputFileSizes outputs $
+      Map.fromList [(output.path, fileSize) | output <- Set.toList outputs]
   , taskStatKey         = taskStatKey task
   , taskInputSummary    = Just unitSummary
   , taskProducerSummary = Just unitSummary
   }
   where
     task = MkEstTask { name = name, memory = 1024 * 1024 }
-    fileStatKey = encodeFileStatKey (MkEstFileStatKey name)
+    scheduledTask = estimated mempty task
+    outputs = taskOutputs scheduledTask
 
 statsOf :: [TaskRecord EstTask] -> TaskAndFileStats
 statsOf = foldMap recordToStats
@@ -417,6 +420,32 @@ testRecordRoundTrip = do
     measured = MeasuredFromStats (8 * 1024 * 1024) (1024 * 1024)
     corrected = CorrectedByStats 1.5 (3 * 512 * 1024) (1024 * 1024)
 
+-- | Statistics that were written and read again are those that were written, and
+-- give a task the same estimates. The next run has them from a file, the next
+-- bound of the same run has them from memory.
+testStatsRoundTrip :: IO ()
+testStatsRoundTrip = do
+  let
+    stats = statsOf
+      [ estRecord "A" 4 (Just 8_000_001) 4096
+      , estRecord "A" 4 (Just 9_000_001) 4099
+      , estRecord "A" 1 Nothing 4096
+      , estRecord "\"\955\"" 2 (Just 7) 1
+      ]
+    figures given =
+      ( schedulingEstimate (taskResourceEstimates task).memory
+      , map (taskRuntimeEstimate task) [1 .. 8]
+      , map (.fileSize) (Set.toList (taskOutputs task))
+      )
+      where task = estimated given (estTask "A" 1024)
+  case Aeson.eitherDecode (Aeson.encode stats) of
+    Left err ->
+      throwIO $ AssertionFailed $ "FAILED: statistics do not parse: " <> err
+    Right readStats -> do
+      expect "statistics survive the round trip" $ readStats == stats
+      expect "they give the same estimates" $
+        figures readStats == figures stats && figures stats /= figures mempty
+
 -- | What a task record says about the estimates the task ran on.
 testTaskEstimatesAt :: IO ()
 testTaskEstimatesAt = do
@@ -424,29 +453,40 @@ testTaskEstimatesAt = do
     ownMemory = 1024 * 1024
     task = estimated mempty (estTask "A" ownMemory)
     estimates = taskEstimatesAt 4 (taskEstimation task)
-    fileStatKey = encodeFileStatKey (MkEstFileStatKey "A")
   expect "recorded runtime estimate is the scheduler's curve at given CPUs" $
     schedulingEstimate estimates.runtime == taskRuntimeEstimate task 4
   expect "recorded memory estimate is the scheduler's figure" $
     schedulingEstimate estimates.memory == ownMemory
-  expect "file size estimates are keyed as the recorded sizes are" $
-    Map.lookup fileStatKey estimates.fileSizes == Just (EstimatedByTask 100)
 
 -- | Only output files with a file stat key are recorded: their sizes go with
--- the producer summary, which says nothing about the task's inputs.
+-- the producer summary, which says nothing about the task's inputs. Files that
+-- share a key are recorded together, and one that was not measured still has its
+-- estimate.
 testOutputFileSizes :: IO ()
 testOutputFileSizes = do
   let
     path = VirtualFilePath . fromString
-    keyA = encodeFileStatKey (MkEstFileStatKey "A")
-    output name key = MkSizedTaskFile
-      { path = path name, fileStatKey = key, fileSize = EstimatedByTask 0 }
-    outputs =
-      Set.fromList [output "/out/a" (Just keyA), output "/out/b" Nothing]
+    statKey = encodeFileStatKey . MkEstFileStatKey
+    output name key estimate = MkSizedTaskFile
+      { path = path name, fileStatKey = key, fileSize = EstimatedByTask estimate }
+    outputs = Set.fromList
+      [ output "/out/a1" (Just (statKey "A")) 11
+      , output "/out/a2" (Just (statKey "A")) 11
+      , output "/out/b"  (Just (statKey "B")) 22
+      , output "/out/c"  Nothing              33
+      ]
     sizes = Map.fromList
-      [(path "/out/a", 10), (path "/out/b", 20), (path "/in/c", 30)]
+      [ (path "/out/a1", 10), (path "/out/a2", 12), (path "/out/c", 30)
+      , (path "/in/d", 40) ]
+    recorded = outputFileSizes outputs sizes
+    sizesOf name = (\files -> (files.estimated, sort files.measured))
+      <$> Map.lookup (statKey name) recorded
   expect "only outputs with a file stat key are recorded" $
-    outputFileSizes outputs sizes == Map.singleton keyA (NonEmpty.singleton 10)
+    Map.keysSet recorded == Set.fromList [statKey "A", statKey "B"]
+  expect "files that share a key are recorded together" $
+    sizesOf "A" == Just (EstimatedByTask 11, [10, 12])
+  expect "a file that was not measured is recorded with its estimate" $
+    sizesOf "B" == Just (EstimatedByTask 22, [])
 
 -- | A files-only task has a producer summary only when one of its output files
 -- has a file stat key, as for a 'Hyperion.Scheduler.Task.Task.Task'.
@@ -519,6 +559,7 @@ runTest = do
   testFileSizeAccuracy
   testAccuracyRatios
   testRecordRoundTrip
+  testStatsRoundTrip
   testTaskEstimatesAt
   testOutputFileSizes
   testFilesOnlyProducerSummary

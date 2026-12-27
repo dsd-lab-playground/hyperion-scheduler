@@ -389,11 +389,11 @@ runNodeLoop
         , taskMemory          = res.remoteTaskMemory
         , taskNode            = node
         , taskNumCPUs         = numCpus
-        , taskFileSizes       =
-            outputFileSizes (taskOutputs task) res.remoteTaskFileSizes
         -- What the task was scheduled on, recorded next to what it used, so
         -- that estimates can be checked against reality after the run.
         , taskEstimates       = taskEstimatesAt numCpus (taskEstimation task)
+        , taskOutputFiles     =
+            outputFileSizes (taskOutputs task) res.remoteTaskFileSizes
         , taskStatKey         = taskStatKey task
         , taskInputSummary    = inputSummary
         , taskProducerSummary = producerSummary

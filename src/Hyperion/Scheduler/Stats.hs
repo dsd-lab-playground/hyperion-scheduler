@@ -16,6 +16,7 @@ module Hyperion.Scheduler.Stats
   ( TaskAndFileStats (..)
   , TaskRecord (..)
   , ScheduledEstimates (..)
+  , OutputFileSizes (..)
   , TaskStats (..)
   , TaskResourceMap
   , FileStats (..)
@@ -66,7 +67,7 @@ import Data.List.NonEmpty             qualified as NonEmpty
 import Data.Map.Monoidal              (MonoidalMap (..))
 import Data.Map.Strict                (Map)
 import Data.Map.Strict                qualified as Map
-import Data.Maybe                     (fromMaybe, mapMaybe)
+import Data.Maybe                     (fromMaybe, mapMaybe, maybeToList)
 import Data.Set                       (Set)
 import Data.Set                       qualified as Set
 import Data.Time                      (UTCTime)
@@ -116,8 +117,10 @@ data TaskRecord a = MkTaskRecord
   , taskMemory          :: Maybe MemorySize
   , taskNode            :: Node
   , taskNumCPUs         :: NumCPUs
-  , taskFileSizes       :: Map FileStatKey (NonEmpty FileSize)
   , taskEstimates       :: ScheduledEstimates
+  , taskOutputFiles     :: Map FileStatKey OutputFileSizes
+    -- ^ The output files that have a file stat key. An input's sizes are in the
+    -- record of the task that made it.
   , taskStatKey         :: Maybe StatKey
     -- ^ Recorded rather than recomputed from 'task': a stat key is a reduced
     -- projection of the task, and the projection needs a typed key and its
@@ -139,15 +142,20 @@ data TaskRecord a = MkTaskRecord
 -- the input to scheduling, so a prediction stored there could later be consumed
 -- as though it had been observed. A task record is only ever written.
 data ScheduledEstimates = MkScheduledEstimates
-  { memory    :: Estimate MemorySize
-  , runtime   :: Estimate NominalDiffTime
+  { memory  :: Estimate MemorySize
+  , runtime :: Estimate NominalDiffTime
     -- ^ At the 'NumCPUs' the task was given, so it pairs with
     -- 'taskTimeOnWorker'.
-  , fileSizes :: Map FileStatKey (Estimate FileSize)
-    -- ^ Keyed as 'taskFileSizes' is, so predicted and actual sizes line up key
-    -- by key. Output files only, because those are the ones a run measures; an
-    -- input's predicted size belongs to the record of the task that produced
-    -- it.
+  } deriving (Eq, Ord, Show, Generic, ToJSON, FromJSON)
+
+-- | The sizes of a task's output files with one file stat key. The two are kept
+-- together because the keys take most of the space in a file of records: a task
+-- can write dozens of files, each with a key of its own.
+data OutputFileSizes = MkOutputFileSizes
+  { estimated :: Estimate FileSize
+    -- ^ Of each of the files: those that share a key are estimated alike.
+  , measured  :: [FileSize]
+    -- ^ Of those files whose size could be measured.
   } deriving (Eq, Ord, Show, Generic, ToJSON, FromJSON)
 
 -- | The estimates a task was scheduled on, as of the given CPU allocation,
@@ -155,15 +163,8 @@ data ScheduledEstimates = MkScheduledEstimates
 -- scheduler used, so the two cannot disagree.
 taskEstimatesAt :: NumCPUs -> TaskEstimation -> ScheduledEstimates
 taskEstimatesAt numCpus estimation = MkScheduledEstimates
-  { memory    = estimation.estimates.memory
-  , runtime   = fmap ($ numCpus) estimation.estimates.runtime
-  -- Files sharing a stat key are estimated alike, so the duplicates this
-  -- discards are equal anyway.
-  , fileSizes = Map.fromListWith max
-      [ (statKey, info.fileSize)
-      | info <- Set.toList estimation.outputs
-      , Just statKey <- [info.fileStatKey]
-      ]
+  { memory  = estimation.estimates.memory
+  , runtime = fmap ($ numCpus) estimation.estimates.runtime
   }
 
 -- | Measured resource usage over what was predicted for it, so a ratio above
@@ -186,13 +187,12 @@ fileSizeAccuracyBy
   -> Map FileStatKey (Trials Double)
 fileSizeAccuracyBy predicted records = getMonoidalMap $ foldMap one records
   where
-    one record = MonoidalMap $ Map.mapMaybe id $ Map.intersectionWith score
-      record.taskFileSizes record.taskEstimates.fileSizes
-    score measured estimate = case realToFrac (predicted estimate) of
+    one record = MonoidalMap $ Map.mapMaybe score record.taskOutputFiles
+    score sizes = case realToFrac (predicted sizes.estimated) of
       prediction
         | prediction <= 0 -> Nothing
         | otherwise ->
-            Just $ toTrials $ NonEmpty.map (ratio prediction) measured
+            toTrials . NonEmpty.map (ratio prediction) <$> nonEmpty sizes.measured
     ratio prediction size = fromIntegral size / prediction
 
 -- | Scores records against one of their two estimates, grouped by whatever
@@ -260,7 +260,8 @@ modelFileSizeAccuracyOf records = getMonoidalMap $ foldMap one records
     one record = MonoidalMap $ Map.fromList
       [ (fileStatKey, toTrials (NonEmpty.map (ratio prediction) sizes))
       | Just summary <- [decodeSummary =<< record.taskProducerSummary]
-      , (fileStatKey, sizes) <- Map.toList record.taskFileSizes
+      , (fileStatKey, files) <- Map.toList record.taskOutputFiles
+      , Just sizes <- [nonEmpty files.measured]
       , Just key <- [decodeFileStatKey @k fileStatKey]
       , let prediction = realToFrac (fileSizeEstimate key summary) :: Double
       , prediction > 0
@@ -485,25 +486,33 @@ recordToStats record = MkTaskAndFileStats taskStats fileStats where
       Map.singleton statKey $ Map.singleton
         (summaryOf record.taskInputSummary) (taskResourceMapSingleton time record)
     _ -> Map.empty
-  fileStats = MkFileStats $ Map.map
-    (Map.singleton (summaryOf record.taskProducerSummary) . toTrials)
-    record.taskFileSizes
+  fileStats = MkFileStats $ Map.mapMaybe
+    (fmap (Map.singleton (summaryOf record.taskProducerSummary) . toTrials)
+      . nonEmpty . (.measured))
+    record.taskOutputFiles
   -- Records from tasks whose files have no stat key have no summary either.
   summaryOf = fromMaybe unitSummary
 
--- | The measured sizes of a task's output files, by file stat key, as a
--- 'TaskRecord' holds them. Outputs only: their sizes are recorded with the
--- producer summary. Files with no file stat key are not recorded.
+-- | The sizes of a task's output files, by file stat key, given those that were
+-- measured. Files with no file stat key are not recorded.
 outputFileSizes
   :: Set SizedTaskFile
   -> Map VirtualFilePath FileSize
-  -> Map FileStatKey (NonEmpty FileSize)
-outputFileSizes outputs sizes = Map.fromListWith (<>)
-  [ (statKey, NonEmpty.singleton size)
-  | info <- Set.toList outputs
-  , Just statKey <- [info.fileStatKey]
-  , Just size <- [Map.lookup info.path sizes]
+  -> Map FileStatKey OutputFileSizes
+outputFileSizes outputs measuredSizes = Map.fromListWith sameKey
+  [ (statKey, MkOutputFileSizes
+      { estimated = file.fileSize
+      , measured  = maybeToList (Map.lookup file.path measuredSizes)
+      })
+  | file <- Set.toList outputs
+  , Just statKey <- [file.fileStatKey]
   ]
+  where
+    -- Files that share a key are estimated alike, so either estimate will do.
+    sameKey x y = MkOutputFileSizes
+      { estimated = x.estimated
+      , measured  = x.measured <> y.measured
+      }
 
 -- | Sizes are exact: 'Trials' keeps its extremes in the measured type, so a
 -- byte count never passes through a 'Double'.

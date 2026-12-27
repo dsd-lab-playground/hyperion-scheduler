@@ -19,7 +19,6 @@ import Data.Aeson                            qualified as Aeson
 import Data.Binary                           (Binary)
 import Data.Foldable                         (traverse_)
 import Data.IORef                            (IORef, readIORef)
-import Data.List.NonEmpty                    qualified as NonEmpty
 import Data.Map.Strict                       qualified as Map
 import Data.Maybe                            (isJust)
 import Data.Set                              qualified as Set
@@ -45,6 +44,7 @@ import Hyperion.Scheduler.StatKey            (EncodedSummary (..),
                                               encodeFileStatKey, encodeStatKey,
                                               encodeSummary, nearSummaries)
 import Hyperion.Scheduler.Stats              (Accuracy (..),
+                                              OutputFileSizes (..),
                                               ScheduledEstimates (..),
                                               TaskAndFileStats, TaskRecord (..),
                                               Trials (..), modelAccuracyOf,
@@ -259,13 +259,13 @@ sumRecord total largest memory runtime outputSize = MkTaskRecord
   , taskMemory          = Just memory
   , taskNode            = testNode
   , taskNumCPUs         = 1
-  , taskFileSizes       = Map.singleton
-      (encodeFileStatKey MkSumStatKey) (NonEmpty.singleton outputSize)
   , taskEstimates       = MkScheduledEstimates
-      { memory    = EstimatedByTask 0
-      , runtime   = EstimatedByTask 0
-      , fileSizes = Map.empty
+      { memory  = EstimatedByTask 0
+      , runtime = EstimatedByTask 0
       }
+  , taskOutputFiles     = Map.singleton (encodeFileStatKey MkSumStatKey)
+      MkOutputFileSizes
+        { estimated = EstimatedByTask 0, measured = [outputSize] }
   , taskStatKey         = Just (encodeStatKey MkSumStatKey)
   , taskInputSummary    = Just (encodeSummary (MkTotalInputFileSize total))
   , taskProducerSummary = Just (encodeSummary (MkMaxInputFileSize largest))
