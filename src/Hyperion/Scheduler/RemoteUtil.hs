@@ -187,6 +187,13 @@ callOnNode = call' closureSerializableDict
 -- that lasts for the whole run and sends to a new port for each task would
 -- collect one connection per task, and each process that ends on its node goes
 -- through all of the node's connections: with 40,000 of them this took 7 ms.
+--
+-- Only for a node to which another connection stays open. If this one is the
+-- last, the socket closes with it, and a message that is sent around that moment
+-- can be lost without an error. The node supervisor keeps such connections: to a
+-- worker, the one of the process that launched it ('withWorker'), until the
+-- worker is told to shut down; to the master, the one over which the supervisor
+-- sent its process id when it started, for the whole run.
 sendChanAndDisconnect :: Serializable a => SendPort a -> a -> Process ()
 sendChanAndDisconnect port message = do
   sendChan port message

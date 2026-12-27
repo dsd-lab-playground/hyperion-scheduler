@@ -189,6 +189,7 @@ supervisorMain logPaths startupPort = do
     link slotPid
     pure slotPid
   let slotMap = Map.fromList (zip [0 ..] slots)
+  -- The connection stays open, as 'sendChanAndDisconnect' needs it.
   getSelfPid >>= sendChan startupPort
   let
     loop = receiveWait [match handle]
