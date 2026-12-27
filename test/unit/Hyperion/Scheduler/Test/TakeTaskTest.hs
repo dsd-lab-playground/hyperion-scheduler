@@ -99,5 +99,5 @@ testWait = do
     all (\time -> second.queued <= time && time <= second.taken) second.firstShortages
   expect "in JSON, the shortages have the names of the resources" $
     case Aeson.toJSON second.firstShortages of
-      Aeson.Object names -> KeyMap.keys names == ["LocalStorage", "Memory"]
+      Aeson.Object names -> Set.fromList (KeyMap.keys names) == Set.fromList ["LocalStorage", "Memory"]
       _                  -> False

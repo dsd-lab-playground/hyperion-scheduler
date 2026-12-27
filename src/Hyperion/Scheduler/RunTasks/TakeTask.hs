@@ -1,6 +1,9 @@
+{-# LANGUAGE OverloadedStrings #-}
+
 -- | How a node takes its next task from the queue that all nodes share.
 module Hyperion.Scheduler.RunTasks.TakeTask
   ( takeTask
+  , acceptReservation
   ) where
 
 import Control.Concurrent.STM                      (atomically)
@@ -9,11 +12,21 @@ import Control.Monad.Catch                         (MonadMask)
 import Control.Monad.IO.Class                      (MonadIO, liftIO)
 import Data.IORef                                  (IORef, readIORef,
                                                     writeIORef)
+import Data.Map.Strict                             (Map)
+import Data.Map.Strict                             qualified as Map
+import Data.Set                                    qualified as Set
+import Hyperion                                    (WorkerAddr)
+import Hyperion.Log                                qualified as Log
+import Hyperion.Scheduler.FilePath                 (VirtualFilePath)
+import Hyperion.Scheduler.FileService              (Response (..))
+import Hyperion.Scheduler.RunTasks.QueuedTask      (QueuedTask, recordShortages)
 import Hyperion.Scheduler.RunTasks.TChangeNotifier (TChangeNotifier,
-                                                    notifyChange,
-                                                    notifyChangeM)
+                                                    notifyChange, notifyChangeM)
+import Hyperion.Scheduler.Task.IsTask              (Tag)
+import Hyperion.Scheduler.TaskWait                 (Resource (LocalStorage))
 import Hyperion.Scheduler.TPrioQueue               (TPrioQueue)
 import Hyperion.Scheduler.TPrioQueue               qualified as TPrioQueue
+import Hyperion.Scheduler.Types                    (FileSize)
 
 -- | Takes the first task of the queue, if the node has room for it: if it 'fits'
 -- and then 'reserveFiles', a request to the node's file manager, succeeds.
@@ -37,7 +50,9 @@ takeTask
   -> IORef Bool
   -- ^ Whether the node's last request was refused. Each node has its own.
   -> (a -> m Bool)
+  -- ^ Check memory and CPU capacity under the queue lock. Do not change the queue.
   -> (a -> m Bool)
+  -- ^ Reserve the files. Return 'False' when the disk is full.
   -> m (Either (Maybe a) a)
 takeTask queue changes lock lastRefusedVar fits reserveFiles = do
   lastRefused <- liftIO $ readIORef lastRefusedVar
@@ -72,3 +87,18 @@ takeTask queue changes lock lastRefusedVar fits reserveFiles = do
         else do
           onRefused task
           pure $ Left $ Just task
+
+-- | Return 'True' on success. Record a disk shortage before 'takeTask' puts
+-- the task back. Any other failure stops the run.
+acceptReservation
+  :: MonadIO m
+  => WorkerAddr -> Maybe Tag -> QueuedTask a
+  -> (Response, Map VirtualFilePath FileSize) -> m Bool
+acceptReservation node tag queuedTask (response, localFileSizes) =
+  case response of
+    ReserveSuccess -> pure True
+    ReserveLimitExceeded _ _ -> do
+      Log.warn "Cannot dequeue task, waiting until more local storage space becomes available"
+        (response, node, tag, Map.lookupMin localFileSizes)
+      False <$ recordShortages queuedTask (Set.singleton LocalStorage)
+    _ -> Log.throwError $ "Failed to reserve space for task files: " ++ show (response, localFileSizes)

@@ -7,7 +7,8 @@
 -- another node leaves no connection behind.
 module Hyperion.Scheduler.Test.LocalProcessesTest (runTest) where
 
-import Control.Concurrent                         (setNumCapabilities,
+import Control.Concurrent                         (getNumCapabilities,
+                                                   setNumCapabilities,
                                                    threadDelay)
 import Control.Concurrent.MVar                    (newEmptyMVar, putMVar,
                                                    readMVar, takeMVar)
@@ -19,7 +20,8 @@ import Control.Distributed.Process.Internal.Types (LocalNode, localConnections,
 import Control.Distributed.Process.Node           (forkProcess, initRemoteTable,
                                                    newLocalNode, runProcess)
 import Control.Exception                          (AssertionFailed (..),
-                                                   ErrorCall (..), throwIO)
+                                                   ErrorCall (..), bracket,
+                                                   throwIO)
 import Control.Monad                              (forM_, replicateM,
                                                    replicateM_, unless)
 import Control.Monad.Catch                        (try)
@@ -108,12 +110,13 @@ connectionsAfterSending sendOn = do
 runTest :: IO ()
 runTest = do
   -- With one, processes that fail together hardly ever get in each other's way.
-  setNumCapabilities 2
-  jobs <- timeout 30_000_000 $ runJobLocal' $ do
-    failure <- failureOfLinkedJob
-    failuresOfMany <- replicateM 100 failureOfManyTogether
-    waitForLinkedJobToEnd
-    pure (failure, failuresOfMany)
+  jobs <- bracket getNumCapabilities setNumCapabilities $ \_ -> do
+    setNumCapabilities 2
+    timeout 30_000_000 $ runJobLocal' $ do
+      failure <- failureOfLinkedJob
+      failuresOfMany <- replicateM 100 failureOfManyTogether
+      waitForLinkedJobToEnd
+      pure (failure, failuresOfMany)
   case jobs of
     Just (failure, failuresOfMany) -> do
       expect "the error of a linked job is thrown to the one who started it" $

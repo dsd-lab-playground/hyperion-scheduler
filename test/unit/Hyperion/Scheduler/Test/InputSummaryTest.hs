@@ -30,8 +30,7 @@ import Hyperion.OsString                     (fromString)
 import Hyperion.Scheduler.FilePath           (VirtualFilePath (..))
 import Hyperion.Scheduler.JsonText           (toJsonText)
 import Hyperion.Scheduler.PathResolver       (PathResolver (..))
-import Hyperion.Scheduler.StatKey            (EncodedSummary,
-                                              FileStatKey (..),
+import Hyperion.Scheduler.StatKey            (EncodedSummary, FileStatKey (..),
                                               FromInputFiles (..),
                                               InputFile (..),
                                               InputFileSizes (..),
@@ -59,8 +58,8 @@ import Hyperion.Scheduler.Task.IsTask        (InputInfos, Model (..),
 import Hyperion.Scheduler.Task.Task          (DepKeys, Task (..), TaskKey (..),
                                               TaskKind (..), getPath,
                                               taskShapeOf)
-import Hyperion.Scheduler.Test.Counted       (counted, newCounter, resetCounter)
 import Hyperion.Scheduler.TaskWait           (noWait)
+import Hyperion.Scheduler.Test.Counted       (counted, newCounter, resetCounter)
 import Hyperion.Scheduler.Types              (Estimate (..), FileSize,
                                               MemorySize, Node (..),
                                               defaultRuntimeEstimate,

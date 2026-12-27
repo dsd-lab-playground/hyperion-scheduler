@@ -6,26 +6,38 @@
 -- a file service, and uses a temporary directory.
 module Hyperion.Scheduler.Test.FileUsagesTest (runTest) where
 
-import Control.Exception              (AssertionFailed (..), ErrorCall (..),
-                                       throwIO)
-import Control.Monad                  (unless)
-import Control.Monad.Catch            (try)
-import Control.Monad.Reader           (lift)
-import Data.List                      (isInfixOf)
-import Data.Map.Strict                qualified as Map
-import Data.Set                       qualified as Set
-import Hyperion.Job                   (runJobLocal')
-import Hyperion.OsPath                ((</>))
-import Hyperion.OsString              (fromString)
-import Hyperion.Scheduler.Config      (Config (..))
-import Hyperion.Scheduler.FilePath    (VirtualFilePath (..))
-import Hyperion.Scheduler.FileService (Response (..), decrementActiveFileUsages,
-                                       reserveFilesOnNode, withFileService)
-import Hyperion.Scheduler.RemoteUtil  (getJobNodes)
-import Hyperion.Scheduler.Types       (Node (address))
-import System.Directory               (createDirectoryIfMissing,
-                                       getTemporaryDirectory)
-import System.FilePath                qualified as FilePath
+import Control.Concurrent.STM                      (atomically)
+import Control.Concurrent.Utils                    (mkExclusiveLock)
+import Control.Exception                           (AssertionFailed (..),
+                                                    ErrorCall (..), throwIO)
+import Control.Monad                               (unless)
+import Control.Monad.Catch                         (try)
+import Control.Monad.IO.Class                      (liftIO)
+import Control.Monad.Reader                        (lift)
+import Data.IORef                                  (newIORef)
+import Data.List                                   (isInfixOf)
+import Data.Map.Strict                             qualified as Map
+import Data.Set                                    qualified as Set
+import Hyperion.Job                                (runJobLocal')
+import Hyperion.OsPath                             ((</>))
+import Hyperion.OsString                           (fromString)
+import Hyperion.Scheduler.Config                   (Config (..))
+import Hyperion.Scheduler.FilePath                 (VirtualFilePath (..))
+import Hyperion.Scheduler.FileService              (Response (..),
+                                                    decrementActiveFileUsages,
+                                                    reserveFilesOnNode,
+                                                    withFileService)
+import Hyperion.Scheduler.RemoteUtil               (getJobNodes)
+import Hyperion.Scheduler.RunTasks.QueuedTask      (getTaskWait, newQueuedTasks)
+import Hyperion.Scheduler.RunTasks.TakeTask        (acceptReservation, takeTask)
+import Hyperion.Scheduler.RunTasks.TChangeNotifier (newChangeNotifierIO)
+import Hyperion.Scheduler.TaskWait                 (Resource (..),
+                                                    TaskWait (..))
+import Hyperion.Scheduler.TPrioQueue               qualified as TPrioQueue
+import Hyperion.Scheduler.Types                    (Node (address))
+import System.Directory                            (createDirectoryIfMissing,
+                                                    getTemporaryDirectory)
+import System.FilePath                             qualified as FilePath
 
 expect :: String -> Bool -> IO ()
 expect label cond = do
@@ -59,6 +71,33 @@ runTest = do
           decrementActiveFileUsages service (Set.singleton file) node
       lift $ do
         used <- sequence [reserveInputs [(file, 10)], reserveInputs [(file, 10)]]
+        -- Exercise both responses of the local manager without depending on
+        -- cleanup timing. A smaller reservation stands in for more free space.
+        queue <- TPrioQueue.new (const ())
+        changes <- liftIO newChangeNotifierIO
+        lock <- liftIO mkExclusiveLock
+        lastRefused <- liftIO $ newIORef False
+        tasks <- newQueuedTasks [()]
+        liftIO $ atomically $ mapM_ (TPrioQueue.write queue) tasks
+        let request size =
+              takeTask queue changes lock lastRefused (const $ pure True) $ \task -> do
+                let sizes = Map.singleton (VirtualFilePath (storage </> fromString "output")) size
+                response <- reserveFilesOnNode service sizes Set.empty node
+                acceptReservation node Nothing task (response, sizes)
+        rejected <- request 2000
+        first <- case rejected of
+          Left (Just task) -> getTaskWait task
+          _ -> liftIO $ throwIO $ AssertionFailed "the disk limit should leave the task queued"
+        liftIO $ expect "the refused task records only a disk shortage" $
+          Map.keys first.firstShortages == [LocalStorage]
+        retried <- request 10
+        case retried of
+          Right task -> do
+            wait <- getTaskWait task
+            liftIO $ expect "the successful retry preserves the first disk refusal" $
+              wait.firstShortages == first.firstShortages &&
+              all (\time -> wait.queued <= time && time <= wait.taken) wait.firstShortages
+          Left _ -> liftIO $ throwIO $ AssertionFailed "the retry should fit"
         refused <- reserveInputs [(file, 10), (tooLarge, 2000)]
         givenBack <- sequence [giveBack, giveBack]
         givenBackTooOften <- giveBack

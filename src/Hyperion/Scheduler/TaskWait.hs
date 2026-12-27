@@ -34,7 +34,7 @@ instance ToJSONKey Resource where
 instance FromJSONKey Resource where
   fromJSONKey = genericFromJSONKey defaultJSONKeyOptions
 
--- | The wait of a task, from when the files that it needs were there.
+-- | A task’s wait from the start of enqueueing to a successful reservation.
 --
 -- A node with a free CPU looks at the first task of the queue, and leaves it there
 -- if it has too little of something for it. The tasks behind it are then not
@@ -43,11 +43,13 @@ instance FromJSONKey Resource where
 -- it had room for the task's files.
 --
 -- The time from a shortage to 'taken' is not all lost: a task of higher priority can
--- come first meanwhile, and the free CPUs can get other work. How many were free is
--- seen from all the records together.
+-- come first meanwhile, and the free CPUs can get other work. The records of a
+-- completed run allow an estimate of CPU use. A node assigns final CPU
+-- counts after taking a batch, so they need not apply at the time of taking.
 data TaskWait = MkTaskWait
   { queued         :: UTCTime
-    -- ^ When the task joined the queue. For the tasks that a node starts with,
+    -- ^ When the batch was ready to enqueue, including any wait for the queue
+    -- lock. For the tasks that a node starts with,
     -- which are never in the queue, the same as 'taken'.
   , taken          :: UTCTime
     -- ^ When a node had taken it, with room for its files. The node may then take

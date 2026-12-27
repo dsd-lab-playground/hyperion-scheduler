@@ -94,7 +94,8 @@ import Hyperion.Scheduler.RunTasks.StallDetector    (StallDetector,
                                                      recordSettled,
                                                      recordStarted,
                                                      waitForStall)
-import Hyperion.Scheduler.RunTasks.TakeTask         (takeTask)
+import Hyperion.Scheduler.RunTasks.TakeTask         (acceptReservation,
+                                                     takeTask)
 import Hyperion.Scheduler.RunTasks.TaskDistribution (CPUAllocation,
                                                      allocateCpusToTasks,
                                                      distributeInitialTasks)
@@ -125,8 +126,8 @@ import Hyperion.Scheduler.Task                      (EstimatedTask,
                                                      validateNodeLocalInputs)
 import Hyperion.Scheduler.TaskGraph                 (TaskGraph)
 import Hyperion.Scheduler.TaskGraph                 qualified as TaskGraph
-import Hyperion.Scheduler.TaskWait                  (Resource (..),
-                                                     TaskWait, noWait)
+import Hyperion.Scheduler.TaskWait                  (Resource (..), TaskWait,
+                                                     noWait)
 import Hyperion.Scheduler.TPrioQueue                (TPrioQueue)
 import Hyperion.Scheduler.TPrioQueue                qualified as TPrioQueue
 import Hyperion.Scheduler.Types                     (Estimate (..),
@@ -274,17 +275,7 @@ runNodeLoop
               [ Cpus   | taskMinThreads InProgressRun t > freeCpus ]
         reserveFiles queuedTask = do
           let t = queuedTask.task
-          (response, localFileSizes) <- reserveLocalTaskFiles t
-          case response of
-            ReserveSuccess -> pure True
-            ReserveLimitExceeded _ _ -> do
-              -- TODO: if all CPUs are free, shall we try to run the next task? Makes sense if it would help with cleanup.
-              -- TODO: if all CPUs on all nodes are free, we should definitely do something. Either take another task or throw error and exit.
-              Log.warn "Cannot dequeue task, waiting until more local storage space becomes available"
-                -- TODO: we print only one of the files to make logs more compact
-                (response, node.address, taskTag t, listToMaybe $ Map.toAscList localFileSizes)
-              False <$ recordShortages queuedTask (Set.singleton LocalStorage)
-            _ -> Log.throwError $ "Failed to reserve space for task files: " ++ show (response, localFileSizes)
+          reserveLocalTaskFiles t >>= acceptReservation node.address (taskTag t) queuedTask
 
     -- Grow newTasks by repeatedly dequeueing from the taskQueue until
     -- we have no more free cpus or memory. This operation is not
