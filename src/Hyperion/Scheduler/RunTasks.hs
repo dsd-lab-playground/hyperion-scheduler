@@ -381,21 +381,21 @@ runNodeLoop
       -- TODO: use a node-specific TChangeNotifier here?
       notifyChangeM taskQueueNotifier
       liftIO $ writeQueue taskRecordQueue MkTaskRecord
-        { task        = task
-        , taskFetchTime = fetchTime
-        , taskStart   = start
-        , taskRuntime = diffUTCTime end start
-        , taskTimeOnWorker = res.remoteTaskTimeOnWorker
-        , taskMemory  = res.remoteTaskMemory
-        , taskNode    = node
-        , taskNumCPUs = numCpus
-        , taskFileSizes =
+        { task                = task
+        , taskFetchTime       = fetchTime
+        , taskStart           = start
+        , taskRequestTime     = diffUTCTime end start
+        , taskTimeOnWorker    = res.remoteTaskTimeOnWorker
+        , taskMemory          = res.remoteTaskMemory
+        , taskNode            = node
+        , taskNumCPUs         = numCpus
+        , taskFileSizes       =
             outputFileSizes (taskOutputs task) res.remoteTaskFileSizes
         -- What the task was scheduled on, recorded next to what it used, so
         -- that estimates can be checked against reality after the run.
-        , taskEstimates = taskEstimatesAt numCpus (taskEstimation task)
-        , taskStatKey = taskStatKey task
-        , taskInputSummary = inputSummary
+        , taskEstimates       = taskEstimatesAt numCpus (taskEstimation task)
+        , taskStatKey         = taskStatKey task
+        , taskInputSummary    = inputSummary
         , taskProducerSummary = producerSummary
         }
       -- NB: this should be the last operation, since the nodeLoop process is killed

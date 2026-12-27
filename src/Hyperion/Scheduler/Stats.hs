@@ -106,7 +106,7 @@ data TaskRecord a = MkTaskRecord
     -- has no node-local inputs.
   , taskStart           :: UTCTime
     -- ^ When the master sent the task off.
-  , taskRuntime         :: NominalDiffTime
+  , taskRequestTime     :: NominalDiffTime
     -- ^ From 'taskStart' until the master had the result: also the wait for a
     -- worker process, and the messages. Only for people to look at: the wait
     -- depends on how busy the node was, not on the task.

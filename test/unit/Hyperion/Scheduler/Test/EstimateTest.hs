@@ -12,7 +12,7 @@
 module Hyperion.Scheduler.Test.EstimateTest where
 
 import Control.Exception                     (AssertionFailed (..), throwIO)
-import Control.Monad                         (guard, unless)
+import Control.Monad                         (unless)
 import Data.Aeson                            (FromJSON, ToJSON)
 import Data.Aeson                            qualified as Aeson
 import Data.Binary                           (Binary)
@@ -155,19 +155,19 @@ testNode = MkNode
 estRecord
   :: String -> NumCPUs -> Maybe MemorySize -> FileSize -> TaskRecord EstTask
 estRecord name numCpus memory fileSize = MkTaskRecord
-  { task          = task
-  , taskFetchTime = 1
-  , taskStart     = UTCTime (fromGregorian 2026 1 1) 0
-  , taskRuntime   = 100
-  , taskTimeOnWorker = 98 <$ guard (numCpus > 0)
-  , taskMemory    = memory
-  , taskNode      = testNode
-  , taskNumCPUs   = numCpus
-  , taskFileSizes = Map.singleton fileStatKey (NonEmpty.singleton fileSize)
-  , taskEstimates =
+  { task                = task
+  , taskFetchTime       = 1
+  , taskStart           = UTCTime (fromGregorian 2026 1 1) 0
+  , taskRequestTime     = 100
+  , taskTimeOnWorker    = if numCpus > 0 then Just 98 else Nothing
+  , taskMemory          = memory
+  , taskNode            = testNode
+  , taskNumCPUs         = numCpus
+  , taskFileSizes       = Map.singleton fileStatKey (NonEmpty.singleton fileSize)
+  , taskEstimates       =
       taskEstimatesAt numCpus (taskEstimation (estimated mempty task))
-  , taskStatKey   = taskStatKey task
-  , taskInputSummary = Just unitSummary
+  , taskStatKey         = taskStatKey task
+  , taskInputSummary    = Just unitSummary
   , taskProducerSummary = Just unitSummary
   }
   where
