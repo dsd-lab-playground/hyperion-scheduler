@@ -78,7 +78,8 @@ import Hyperion.Scheduler.RunTasks.NodeStatus       qualified as NodeStatus
 import Hyperion.Scheduler.RunTasks.ProgressMap      (ProgressMap)
 import Hyperion.Scheduler.RunTasks.ProgressMap      qualified as ProgressMap
 import Hyperion.Scheduler.RunTasks.QueuedTask       (QueuedTask (..),
-                                                     finishWait, newQueuedTasks,
+                                                     getTaskWait,
+                                                     newQueuedTasks,
                                                      recordShortages)
 import Hyperion.Scheduler.RunTasks.RemoteRunTask    (RemoteRunTaskResult (..),
                                                      remoteRunTask)
@@ -93,8 +94,7 @@ import Hyperion.Scheduler.RunTasks.StallDetector    (StallDetector,
                                                      recordSettled,
                                                      recordStarted,
                                                      waitForStall)
-import Hyperion.Scheduler.RunTasks.TakeTask         (LeftInQueue (..),
-                                                     takeTask)
+import Hyperion.Scheduler.RunTasks.TakeTask         (takeTask)
 import Hyperion.Scheduler.RunTasks.TaskDistribution (CPUAllocation,
                                                      allocateCpusToTasks,
                                                      distributeInitialTasks)
@@ -255,21 +255,25 @@ runNodeLoop
       :: MemorySize -> NumCPUs
       -> Job (Either (Maybe (EstimatedTask a)) (TakenTask a))
     dequeueTask freeMem freeCpus = lift $ do
-      result <- takeTask taskQueue taskQueueNotifier taskQueueLock lastRefusedVar
-        (shortagesFor . (.task)) (reserveFiles . (.task))
+      result <- takeTask taskQueue taskQueueNotifier taskQueueLock lastRefusedVar fits reserveFiles
       case result of
+        Left first       -> pure $ Left $ (.task) <$> first
         Right queuedTask -> do
-          wait <- finishWait queuedTask
+          wait <- getTaskWait queuedTask
+          Log.debug "Took a task from the queue (node, tag, priority, wait)"
+            (node.address, taskTag queuedTask.task, taskQueue.elemPriority queuedTask, wait)
           pure $ Right $ MkTakenTask queuedTask.task wait
-        Left Nothing -> pure $ Left Nothing
-        Left (Just (MkLeftInQueue queuedTask shortages)) -> do
-          recordShortages queuedTask shortages
-          pure $ Left $ Just queuedTask.task
       where
-        shortagesFor t = Set.fromList $
-          [ Memory | taskMemoryCapped node.memory t > freeMem ] <>
-          [ Cpus   | taskMinThreads InProgressRun t > freeCpus ]
-        reserveFiles t = do
+        fits queuedTask
+          | Set.null shortages = pure True
+          | otherwise          = False <$ recordShortages queuedTask shortages
+          where
+            t = queuedTask.task
+            shortages = Set.fromList $
+              [ Memory | taskMemoryCapped node.memory t > freeMem ] <>
+              [ Cpus   | taskMinThreads InProgressRun t > freeCpus ]
+        reserveFiles queuedTask = do
+          let t = queuedTask.task
           (response, localFileSizes) <- reserveLocalTaskFiles t
           case response of
             ReserveSuccess -> pure True
@@ -279,7 +283,7 @@ runNodeLoop
               Log.warn "Cannot dequeue task, waiting until more local storage space becomes available"
                 -- TODO: we print only one of the files to make logs more compact
                 (response, node.address, taskTag t, listToMaybe $ Map.toAscList localFileSizes)
-              pure False
+              False <$ recordShortages queuedTask (Set.singleton LocalStorage)
             _ -> Log.throwError $ "Failed to reserve space for task files: " ++ show (response, localFileSizes)
 
     -- Grow newTasks by repeatedly dequeueing from the taskQueue until

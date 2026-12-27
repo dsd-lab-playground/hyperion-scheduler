@@ -160,9 +160,9 @@ estRecord
 estRecord name numCpus memory fileSize = MkTaskRecord
   { task                = task
   , taskWait            = MkTaskWait
-      { queued    = UTCTime (fromGregorian 2025 12 31) 0
-      , taken     = UTCTime (fromGregorian 2025 12 31) 86390
-      , shortages = Map.fromList [(Memory, UTCTime (fromGregorian 2025 12 31) 80000)]
+      { queued         = UTCTime (fromGregorian 2025 12 31) 0
+      , taken          = UTCTime (fromGregorian 2025 12 31) 86390
+      , firstShortages = Map.fromList [(Memory, UTCTime (fromGregorian 2025 12 31) 80000)]
       }
   , taskFetchTime       = 1
   , taskStart           = UTCTime (fromGregorian 2026 1 1) 0

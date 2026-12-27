@@ -104,7 +104,8 @@ data TaskRecord a = MkTaskRecord
   { task                :: a
   , taskWait            :: TaskWait
     -- ^ In the queue, until a node took the task. From then until 'taskStart' it
-    -- waited for its CPUs' workers, and for its input files ('taskFetchTime').
+    -- waited while its node took more tasks, for the workers of its CPUs, and for
+    -- its input files ('taskFetchTime').
   , taskFetchTime       :: NominalDiffTime
     -- ^ How long it took to fetch the node-local input files from other nodes
     -- before 'taskStart', with the wait for other fetches. Zero for a task that

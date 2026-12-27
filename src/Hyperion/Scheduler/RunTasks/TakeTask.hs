@@ -1,10 +1,6 @@
-{-# LANGUAGE DuplicateRecordFields #-}
-{-# LANGUAGE NoFieldSelectors      #-}
-
 -- | How a node takes its next task from the queue that all nodes share.
 module Hyperion.Scheduler.RunTasks.TakeTask
   ( takeTask
-  , LeftInQueue (..)
   ) where
 
 import Control.Concurrent.STM                      (atomically)
@@ -13,26 +9,16 @@ import Control.Monad.Catch                         (MonadMask)
 import Control.Monad.IO.Class                      (MonadIO, liftIO)
 import Data.IORef                                  (IORef, readIORef,
                                                     writeIORef)
-import Data.Set                                    (Set)
-import Data.Set                                    qualified as Set
 import Hyperion.Scheduler.RunTasks.TChangeNotifier (TChangeNotifier,
                                                     notifyChange,
                                                     notifyChangeM)
 import Hyperion.Scheduler.TPrioQueue               (TPrioQueue)
 import Hyperion.Scheduler.TPrioQueue               qualified as TPrioQueue
-import Hyperion.Scheduler.TaskWait                 (Resource (..))
 
--- | The first task of the queue, which a node could not take, and what the node had
--- too little of.
-data LeftInQueue a = MkLeftInQueue
-  { task      :: a
-  , shortages :: Set Resource
-  } deriving (Eq, Show)
-
--- | Takes the first task of the queue, if the node has room for it: if it has no
--- 'shortagesFor' it and then 'reserveFiles', a request to the node's file manager,
--- succeeds. Otherwise the task stays in the queue, and the result is the task that
--- it could not take, 'Nothing' if the queue is empty.
+-- | Takes the first task of the queue, if the node has room for it: if it 'fits'
+-- and then 'reserveFiles', a request to the node's file manager, succeeds.
+-- Otherwise the task stays in the queue, and the result is the task that it could
+-- not take, 'Nothing' if the queue is empty.
 --
 -- The request can take long on a busy node, so the other nodes do not wait for
 -- it: the task is out of the queue and the lock is free. They may take the tasks
@@ -50,24 +36,23 @@ takeTask
   -> Lock
   -> IORef Bool
   -- ^ Whether the node's last request was refused. Each node has its own.
-  -> (a -> Set Resource)
-  -- ^ What the node has too little of for the task, local storage aside
   -> (a -> m Bool)
-  -> m (Either (Maybe (LeftInQueue a)) a)
-takeTask queue changes lock lastRefusedVar shortagesFor reserveFiles = do
+  -> (a -> m Bool)
+  -> m (Either (Maybe a) a)
+takeTask queue changes lock lastRefusedVar fits reserveFiles = do
   lastRefused <- liftIO $ readIORef lastRefusedVar
   if lastRefused
     then withLock lock $ removeFirst >>= reserveOr putBack
     else withLock lock removeFirst >>= reserveOr (withLock lock . putBackAndNotify)
   where
-    removeFirst = liftIO $ atomically $ do
-      first <- TPrioQueue.tryPeek queue
-      case first of
-        Nothing -> pure $ Left Nothing
-        Just task
-          | Set.null shortages -> Right <$> TPrioQueue.read queue
-          | otherwise          -> pure $ Left $ Just $ MkLeftInQueue task shortages
-          where shortages = shortagesFor task
+    -- Only one who holds the lock changes the queue, so the first task is still
+    -- the same when it is removed.
+    removeFirst = do
+      first <- liftIO $ atomically $ TPrioQueue.tryPeek queue
+      hasRoom <- maybe (pure False) fits first
+      if hasRoom
+        then Right <$> liftIO (atomically $ TPrioQueue.read queue)
+        else pure $ Left first
 
     putBack = liftIO . atomically . TPrioQueue.write queue
 
@@ -75,10 +60,7 @@ takeTask queue changes lock lastRefusedVar shortagesFor reserveFiles = do
       TPrioQueue.write queue task
       notifyChange changes
 
-    reserveOr
-      :: (a -> m ())
-      -> Either (Maybe (LeftInQueue a)) a
-      -> m (Either (Maybe (LeftInQueue a)) a)
+    reserveOr :: (a -> m ()) -> Either (Maybe a) a -> m (Either (Maybe a) a)
     reserveOr _ (Left first) = pure $ Left first
     reserveOr onRefused (Right task) = do
       reserved <- reserveFiles task
@@ -89,4 +71,4 @@ takeTask queue changes lock lastRefusedVar shortagesFor reserveFiles = do
           pure $ Right task
         else do
           onRefused task
-          pure $ Left $ Just $ MkLeftInQueue task $ Set.singleton LocalStorage
+          pure $ Left $ Just task

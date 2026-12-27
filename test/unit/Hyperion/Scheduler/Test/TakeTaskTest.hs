@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedRecordDot #-}
+{-# LANGUAGE OverloadedStrings   #-}
 
 -- | What becomes of the shared queue while a node asks for disk space for the
 -- first task, and when it is refused.
@@ -9,14 +10,15 @@ import Control.Concurrent.Utils                    (mkExclusiveLock)
 import Control.Exception                           (AssertionFailed (..),
                                                     throwIO)
 import Control.Monad                               (unless)
+import Data.Aeson                                  qualified as Aeson
+import Data.Aeson.KeyMap                           qualified as KeyMap
 import Data.Functor.Identity                       (Identity (..))
 import Data.IORef                                  (newIORef)
 import Data.Map.Strict                             qualified as Map
 import Data.Set                                    qualified as Set
-import Hyperion.Scheduler.RunTasks.QueuedTask      (finishWait, newQueuedTasks,
+import Hyperion.Scheduler.RunTasks.QueuedTask      (getTaskWait, newQueuedTasks,
                                                     recordShortages)
-import Hyperion.Scheduler.RunTasks.TakeTask        (LeftInQueue (..),
-                                                    takeTask)
+import Hyperion.Scheduler.RunTasks.TakeTask        (takeTask)
 import Hyperion.Scheduler.RunTasks.TChangeNotifier (newChangeNotifierIO)
 import Hyperion.Scheduler.TaskWait                 (Resource (..),
                                                     TaskWait (..))
@@ -45,41 +47,37 @@ runTest = do
       after <- readTVarIO changes
       pure (result, after - before)
     -- A node tries to take a task, with the given answer to its request.
-    -- It has too little of the given resources for a task as large as 3.
-    try node lacking answer = takeTask queue changes lock node
-      (\task -> if task < 3 then Set.empty else lacking) (const answer)
-    leftForDisk task = Left $ Just $ MkLeftInQueue task $ Set.singleton LocalStorage
+    try node fits answer = takeTask queue changes lock node fits (const answer)
     -- Node B tries to take a task, but does not wait for the lock for long.
-    tryB = timeout 100000 $ try nodeB Set.empty (pure True)
+    tryB = timeout 100000 $ try nodeB (const (pure True)) (pure True)
 
-  let lacking = Set.fromList [Cpus, Memory]
-  tooLarge <- announced $ try nodeA lacking (fail "asked for a task that does not fit")
-  expect "a task that does not fit stays first, with what it lacks, and nothing is announced" $
-    tooLarge == (Left (Just (MkLeftInQueue 3 lacking)), 0)
+  tooLarge <- announced $ try nodeA (pure . (< 3)) (fail "asked for a task that does not fit")
+  expect "a task that does not fit stays first, and nothing is announced" $
+    tooLarge == (Left (Just 3), 0)
 
-  refused <- announced $ try nodeA Set.empty (pure False)
+  refused <- announced $ try nodeA (const (pure True)) (pure False)
   firstAfterRefusal <- first
   expect "a refused task is back in the queue, and that is announced" $
-    refused == (leftForDisk 3, 1) && firstAfterRefusal == Just 3
+    refused == (Left (Just 3), 1) && firstAfterRefusal == Just 3
 
-  refusedAgain <- announced $ try nodeA Set.empty $ do
+  refusedAgain <- announced $ try nodeA (const (pure True)) $ do
     other <- tryB
     expect "a node that was refused last time keeps the others waiting" $ other == Nothing
     pure False
   firstAfterSecond <- first
   expect "if it is refused again, the task is back and nothing is announced" $
-    refusedAgain == (leftForDisk 3, 0) && firstAfterSecond == Just 3
+    refusedAgain == (Left (Just 3), 0) && firstAfterSecond == Just 3
 
-  taken <- announced $ try nodeA Set.empty (pure True)
+  taken <- announced $ try nodeA (const (pure True)) (pure True)
   expect "it takes the task when there is room, and that is announced" $ taken == (Right 3, 1)
 
-  overtaken <- try nodeA Set.empty $ do
+  overtaken <- try nodeA (const (pure True)) $ do
     other <- tryB
     expect "after that another node can take the next task meanwhile" $ other == Just (Right 1)
     pure True
   expect "and the node has its own task" $ overtaken == Right 2
 
-  empty <- announced $ try nodeA Set.empty (fail "asked without a task")
+  empty <- announced $ try nodeA (const (pure True)) (fail "asked without a task")
   expect "an empty queue gives no task" $ empty == (Left Nothing, 0)
 
   testWait
@@ -90,12 +88,16 @@ testWait :: IO ()
 testWait = do
   queuedTask <- runIdentity <$> newQueuedTasks (Identity ())
   recordShortages queuedTask $ Set.fromList [Memory]
-  first <- finishWait queuedTask
+  first <- getTaskWait queuedTask
   recordShortages queuedTask $ Set.fromList [Memory, LocalStorage]
-  second <- finishWait queuedTask
+  second <- getTaskWait queuedTask
   expect "a later shortage of the same resource does not replace the first" $
-    Map.keys first.shortages == [Memory] &&
-    Map.keys second.shortages == [Memory, LocalStorage] &&
-    Map.lookup Memory first.shortages == Map.lookup Memory second.shortages
+    Map.keys first.firstShortages == [Memory] &&
+    Map.keys second.firstShortages == [Memory, LocalStorage] &&
+    Map.lookup Memory first.firstShortages == Map.lookup Memory second.firstShortages
   expect "shortages come after joining the queue and before being taken" $
-    all (\time -> second.queued <= time && time <= second.taken) second.shortages
+    all (\time -> second.queued <= time && time <= second.taken) second.firstShortages
+  expect "in JSON, the shortages have the names of the resources" $
+    case Aeson.toJSON second.firstShortages of
+      Aeson.Object names -> KeyMap.keys names == ["LocalStorage", "Memory"]
+      _                  -> False
