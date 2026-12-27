@@ -402,7 +402,12 @@ data WorkerExited = WorkerExited ServiceId ExitCode
 -- OpenBLAS otherwise starts a thread for each core of the node (up to 64) as soon
 -- as it is loaded, also if it never computes with it, and these threads keep
 -- cores busy for a while before they sleep. On a full Expanse node this cost
--- 0.4 s of CPU time for each process, and a task gets a new process each.
+-- 0.4 s of CPU time for each process, and each task gets a new process.
+--
+-- This replaces a number of threads that the user has set for the job. A task
+-- that computes with OpenBLAS on several CPUs must set the number itself: with
+-- @openblas_set_num_threads@, or, for a program that it starts, in that program's
+-- environment.
 oneOpenBlasThread :: [(String, String)] -> [(String, String)]
 oneOpenBlasThread environment =
   (variable, "1") : filter ((/= variable) . fst) environment
