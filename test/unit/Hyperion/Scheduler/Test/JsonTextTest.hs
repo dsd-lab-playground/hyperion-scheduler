@@ -1,7 +1,8 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Equal JSON values have the same 'JsonText', also after they were written to a
--- file and read again: the statistics of earlier runs are found by it.
+-- | A value has the same 'JsonText' however its type orders the fields, and after it
+-- was written to a file and read again: the statistics of earlier runs are found by
+-- it.
 module Hyperion.Scheduler.Test.JsonTextTest where
 
 import Control.Exception             (AssertionFailed (..), throwIO)

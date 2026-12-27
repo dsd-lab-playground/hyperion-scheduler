@@ -28,8 +28,15 @@ import Data.Text.Encoding       (decodeUtf8)
 -- 'toEncoding', as one derived by way of 'GHC.Generics.Generically' does. The
 -- default 'toEncoding' uses 'toJSON', which has to parse the text.
 --
--- Equal values have the same text: 'toJsonText' is the only way to make one, and
--- it sorts the names in each object.
+-- A value has the same text whenever it is made from the same data, and after it
+-- was written here and read back: 'toJsonText' is the only way to make a text, and
+-- it sorts the names in each object. So a key from a file of statistics is found.
+--
+-- It is not true of all values that aeson holds as equal: 1.0 read from a file and
+-- 1 are equal, and have different texts. The scheduler's own files cannot run into
+-- this. Every key in them was written by 'toJsonText', and the form that it gives a
+-- number is one that reading and writing again does not change. In a file that was
+-- edited by hand or rewritten by another program, a key may not be found.
 newtype JsonText = MkJsonText ShortByteString
   deriving newtype (Eq, Ord, NFData)
 
