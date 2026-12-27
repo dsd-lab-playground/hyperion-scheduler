@@ -76,7 +76,7 @@ import Hyperion.Config               (timeForJobWorkerToConnect)
 import Hyperion.Log                  qualified as Log
 import Hyperion.OsPath               (OsPath)
 import Hyperion.OsString             (toString)
-import Hyperion.Scheduler.RemoteUtil (withRemoteService)
+import Hyperion.Scheduler.RemoteUtil (sendChanAndDisconnect, withRemoteService)
 import Hyperion.Util                 (myExecutable, tryLogException)
 import Hyperion.WorkerCommand        (WorkerArguments (..),
                                       hyperionWorkerCommand)
@@ -224,7 +224,7 @@ cancel st rid = do
   forM_ mSlotPid $ \slotPid -> send slotPid (CancelRequest rid)
 
 sendReply :: TaskRequest -> Reply -> Process ()
-sendReply (TaskRequest _ replyPort) = sendChan replyPort
+sendReply (TaskRequest _ replyPort) = sendChanAndDisconnect replyPort
 
 -- | A worker ready for one task: the channel its task receiver waits on,
 -- and how to shut the worker down afterwards.
@@ -283,7 +283,7 @@ slotLoop st workerCommand logFile = do
     runRequest request@(TaskRequest closure _) taskPort = do
       ref <- monitor $ sendPortProcessId $ sendPortId taskPort
       (replyPort, replies) <- newChan
-      sendChan taskPort $ TaskRequest closure replyPort
+      sendChanAndDisconnect taskPort $ TaskRequest closure replyPort
       receiveWait
         [ matchChan replies $ \reply -> pure (reply, Just ref)
         , matchIf (isDeathOf ref) $ \(ProcessMonitorNotification _ _ reason) ->

@@ -24,7 +24,7 @@ import Control.Distributed.Process         (Closure, NodeId, Process, ProcessId,
                                             SendPort, kill, matchChan, matchIf,
                                             matchSTM, monitor, newChan,
                                             receiveTimeout, receiveWait,
-                                            spawnLocal)
+                                            reconnectPort, sendChan, spawnLocal)
 import Control.Distributed.Process.Async   (Async, AsyncResult (..), async,
                                             asyncLinked, asyncWorker, cancel,
                                             task, wait, waitSTM, waitTimeout)
@@ -159,6 +159,20 @@ closureSerializableDict = toSerializableDict `cAp` closureDict
 
 callOnNode :: (Typeable a, Static (Binary a)) => NodeId -> Closure (Process a) -> Process a
 callOnNode = call' closureSerializableDict
+
+-- | Send the only message that this process will ever send on the given port,
+-- and close the connection that it was sent over.
+--
+-- distributed-process opens a connection for each pair of a sending process and
+-- a port on another node, and keeps it until the sending process ends. A process
+-- that lasts for the whole run and sends to a new port for each task would
+-- collect one connection per task, and each process that ends on its node goes
+-- through all of the node's connections: with 40,000 of them this took 7 ms.
+sendChanAndDisconnect :: Serializable a => SendPort a -> a -> Process ()
+sendChanAndDisconnect port message = do
+  sendChan port message
+  -- Closes the connection. A new one would be opened only by another message.
+  reconnectPort port
 
 -- * Services on the job's nodes
 
