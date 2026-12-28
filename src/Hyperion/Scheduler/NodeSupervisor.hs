@@ -50,6 +50,7 @@ import Control.Distributed.Process   (DidSpawn (..), MonitorRef, Process,
                                       send, sendChan, sendPortId,
                                       sendPortProcessId, spawnAsync, spawnLocal,
                                       unClosure, unlink, unmonitor)
+import Control.Distributed.Process.Internal.Primitives (unmonitorAsync)
 import Control.Exception             (Exception, SomeException)
 import Control.Monad                 (forM, forM_, forever, join, replicateM_,
                                       void, when)
@@ -144,7 +145,7 @@ runOnNodeSupervisor (NodeSupervisor pid) slot closure = do
   let request = TaskRequest (encodeClosure closure) replyPort
   let finish ref = do
         start <- liftIO getMonotonicTime
-        unmonitor ref
+        unmonitorAsync ref
         end <- liftIO getMonotonicTime
         when (slot `mod` 8 == 0) $ do
           cpu <- liftIO getCPUTime
