@@ -66,6 +66,8 @@ import Data.Set                      (Set)
 import Data.Set                      qualified as Set
 import GHC.Clock                     (getMonotonicTime)
 import GHC.Generics                  (Generic)
+import GHC.Stats                     (RTSStats (gc_cpu_ns), getRTSStats,
+                                      getRTSStatsEnabled)
 import Hyperion                      (Closure, Dict (..),
                                       HyperionStaticConfig (..), Job,
                                       Service (..), ServiceId, Static (..),
@@ -140,7 +142,23 @@ runOnNodeSupervisor
 runOnNodeSupervisor (NodeSupervisor pid) slot closure = do
   (replyPort, replies) <- newChan
   let request = TaskRequest (encodeClosure closure) replyPort
-  reply <- bracket (monitor pid) unmonitor $ \ref -> do
+  let finish ref = do
+        start <- liftIO getMonotonicTime
+        unmonitor ref
+        end <- liftIO getMonotonicTime
+        when (slot `mod` 8 == 0) $ do
+          cpu <- liftIO getCPUTime
+          caps <- liftIO getNumCapabilities
+          enabled <- liftIO getRTSStatsEnabled
+          gc <- if enabled then Just . gc_cpu_ns <$> liftIO getRTSStats else pure Nothing
+          Log.event "Controller acknowledgement"
+            [ "seconds"      .= (end - start)
+            , "cpuPs"        .= cpu
+            , "gcCpuNs"      .= gc
+            , "capabilities" .= caps
+            , "supervisor"   .= show pid
+            ]
+  reply <- bracket (monitor pid) finish $ \ref -> do
     send pid $ RunTask slot request
     receiveWait
       [ matchChan replies pure
