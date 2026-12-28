@@ -29,7 +29,8 @@ import Hyperion.Scheduler.FileService              (Response (..),
                                                     withFileService)
 import Hyperion.Scheduler.RemoteUtil               (getJobNodes)
 import Hyperion.Scheduler.RunTasks.QueuedTask      (getTaskWait, newQueuedTasks)
-import Hyperion.Scheduler.RunTasks.TakeTask        (acceptReservation, takeTask)
+import Hyperion.Scheduler.RunTasks.TakeTask        (handleReservationReply,
+                                                    takeTask)
 import Hyperion.Scheduler.RunTasks.TChangeNotifier (newChangeNotifierIO)
 import Hyperion.Scheduler.TaskWait                 (Resource (..),
                                                     TaskWait (..))
@@ -83,7 +84,7 @@ runTest = do
               takeTask queue changes lock lastRefused (const $ pure True) $ \task -> do
                 let sizes = Map.singleton (VirtualFilePath (storage </> fromString "output")) size
                 response <- reserveFilesOnNode service sizes Set.empty node
-                acceptReservation node Nothing task (response, sizes)
+                handleReservationReply node Nothing task (response, sizes)
         rejected <- request 2000
         first <- case rejected of
           Left (Just task) -> getTaskWait task

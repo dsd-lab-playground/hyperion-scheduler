@@ -3,7 +3,7 @@
 -- | How a node takes its next task from the queue that all nodes share.
 module Hyperion.Scheduler.RunTasks.TakeTask
   ( takeTask
-  , acceptReservation
+  , handleReservationReply
   ) where
 
 import Control.Concurrent.STM                      (atomically)
@@ -90,11 +90,11 @@ takeTask queue changes lock lastRefusedVar fits reserveFiles = do
 
 -- | Return 'True' on success. Record a disk shortage before 'takeTask' puts
 -- the task back. Any other failure stops the run.
-acceptReservation
+handleReservationReply
   :: MonadIO m
   => WorkerAddr -> Maybe Tag -> QueuedTask a
   -> (Response, Map VirtualFilePath FileSize) -> m Bool
-acceptReservation node tag queuedTask (response, localFileSizes) =
+handleReservationReply node tag queuedTask (response, localFileSizes) =
   case response of
     ReserveSuccess -> pure True
     ReserveLimitExceeded _ _ -> do

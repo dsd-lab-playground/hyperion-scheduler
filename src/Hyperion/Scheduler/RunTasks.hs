@@ -94,7 +94,7 @@ import Hyperion.Scheduler.RunTasks.StallDetector    (StallDetector,
                                                      recordSettled,
                                                      recordStarted,
                                                      waitForStall)
-import Hyperion.Scheduler.RunTasks.TakeTask         (acceptReservation,
+import Hyperion.Scheduler.RunTasks.TakeTask         (handleReservationReply,
                                                      takeTask)
 import Hyperion.Scheduler.RunTasks.TaskDistribution (CPUAllocation,
                                                      allocateCpusToTasks,
@@ -275,7 +275,7 @@ runNodeLoop
               [ Cpus   | taskMinThreads InProgressRun t > freeCpus ]
         reserveFiles queuedTask = do
           let t = queuedTask.task
-          reserveLocalTaskFiles t >>= acceptReservation node.address (taskTag t) queuedTask
+          reserveLocalTaskFiles t >>= handleReservationReply node.address (taskTag t) queuedTask
 
     -- Grow newTasks by repeatedly dequeueing from the taskQueue until
     -- we have no more free cpus or memory. This operation is not

@@ -1,3 +1,11 @@
+# Changes in 0.5.0
+
+* `taskKeyHash` lets a task reuse the identifier of its input. The default
+  hashes the complete key as before. List keys now use the ordered child
+  identifiers, so a stored list may be computed again on upgrade.
+* `handleReservationReply` replaces `acceptReservation` and handles both
+  successful reservations and refusals.
+
 # Changes in 0.4.0
 
 * Each completed task has a required `taskWait` field in `TaskRecord` and its JSON.
