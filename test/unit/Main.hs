@@ -5,6 +5,7 @@
 module Main where
 
 import Hyperion.Scheduler.Test.ComputeValueTest     qualified as ComputeValueTest
+import Hyperion.Scheduler.Test.CpuPlacementTest     qualified as CpuPlacementTest
 import Hyperion.Scheduler.Test.DeleteFilesTest      qualified as DeleteFilesTest
 import Hyperion.Scheduler.Test.EstimateTest         qualified as EstimateTest
 import Hyperion.Scheduler.Test.FileCopiesTest       qualified as FileCopiesTest
@@ -44,6 +45,7 @@ main = do
   FileUsagesTest.runTest
   DeleteFilesTest.runTest
   FileCopiesTest.runTest
+  CpuPlacementTest.runTest
   WorkerPoolTest.runTest
   SharedTest.runTest
   RemoteServiceTest.runTest

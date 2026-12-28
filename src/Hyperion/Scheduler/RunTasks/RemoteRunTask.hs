@@ -82,7 +82,7 @@ remoteRunTask mWorker numCpus task = case taskClosure task of
       "remoteRunTask has work to run but no worker to run it on, because the \
       \task was allocated no CPUs: " <> show (taskTag task, numCpus)
     Just w -> do
-      -- TODO: is setTaskCpus really needed?
+      -- The supervisor uses this width when assigning the worker its CPUs.
       local (setTaskCpus numCpus) $
         remoteRunOnNewWorker w $
         static runAndMeasure

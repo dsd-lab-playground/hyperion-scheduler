@@ -62,7 +62,7 @@ import Hyperion.OsString                  (OsString, fromString)
 import Hyperion.Scheduler.ConcurrentQueue (ConcurrentQueue, flushQueue,
                                            newQueue, readQueue, writeQueue)
 import Hyperion.Scheduler.FilePath        (getAddr)
-import Hyperion.Scheduler.NodeSupervisor  (NodeSupervisor, runOnNodeSupervisor,
+import Hyperion.Scheduler.NodeSupervisor  (NodeSupervisor, runOnCpus,
                                            withNodeSupervisor)
 import Hyperion.Scheduler.RemoteUtil      (RemoteService (..), asyncLocalJob,
                                            spawnLocalJob, waitUntilEnded)
@@ -134,8 +134,9 @@ deleteTWorker w =
 remoteRunOnNewWorker
   :: (Typeable a, Static (Binary a))
   => TWorker -> Closure (Process a) -> Job a
-remoteRunOnNewWorker w closure = lift $ decode <$>
-  runOnNodeSupervisor w.supervisor w.workerId.cpuId
+remoteRunOnNewWorker w closure = do
+  width <- asks jobTaskCpus
+  lift $ decode <$> runOnCpus w.supervisor w.workerId.cpuId width
     (static encodeResult `cAp` closureDict `cAp` closure)
 
 encodeResult :: Dict (Binary a) -> Process a -> Process ByteString

@@ -18,6 +18,7 @@ library
       Hyperion.Scheduler
       Hyperion.Scheduler.ConcurrentQueue
       Hyperion.Scheduler.Config
+      Hyperion.Scheduler.CpuPlacement
       Hyperion.Scheduler.FilePath
       Hyperion.Scheduler.FileService
       Hyperion.Scheduler.FileService.FileSender
@@ -148,6 +149,7 @@ test-suite hyperion-scheduler-unit-test
   other-modules:
       Hyperion.Scheduler.Test.ComputeValueTest
       Hyperion.Scheduler.Test.Counted
+      Hyperion.Scheduler.Test.CpuPlacementTest
       Hyperion.Scheduler.Test.DeleteFilesTest
       Hyperion.Scheduler.Test.EstimateTest
       Hyperion.Scheduler.Test.FileCopiesTest

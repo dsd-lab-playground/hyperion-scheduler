@@ -18,6 +18,22 @@ task. The supervisor runs on 2 capabilities and each worker on 1, whatever
 the RTS options of the program and the CPUs of the task (in a threaded RTS).
 A task that wants parallel Haskell can call `setNumCapabilities` itself.
 
+On Linux the supervisor assigns disjoint CPU sets within the job's
+allowed mask. It prefers the smallest NUMA domain with enough free CPUs.
+When none fits it combines the largest free pieces immediately. A worker
+uses `taskset` on all its threads before running the closure. Programs it
+launches inherit this mask unless they change it. This leaves memory
+policy alone. It does not move data already allocated or reserve memory
+per domain. A CPU here is a logical CPU as numbered by Linux.
+
+The supervisor logs whether binding is active. Without `taskset`, a
+readable CPU layout in procfs and sysfs, or enough allowed CPUs for
+the slots, the node keeps its inherited affinity. If an assignment
+fails after discovery, the task fails with an error. The supervisor
+returns each reservation on reply, worker death or cancellation and
+checks the pool at shutdown. This tracks task lifetimes. An external
+child surviving a worker failure can still hold its inherited mask.
+
 The ready workers use memory that task estimates do not count: 20–40 MB each
 on Expanse, i.e. 3–5 GB per node at 128 CPUs. Leave room for it when you set
 `nodeMemory`.

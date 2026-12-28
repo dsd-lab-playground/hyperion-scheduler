@@ -31,61 +31,67 @@ module Hyperion.Scheduler.NodeSupervisor
   ( NodeSupervisor
   , withNodeSupervisor
   , runOnNodeSupervisor
+  , runOnCpus
   ) where
 
-import Control.Concurrent            (forkIO, getNumCapabilities, myThreadId,
-                                      rtsSupportsBoundThreads,
-                                      setNumCapabilities, threadDelay, throwTo)
-import Control.Concurrent.MVar       (MVar, newEmptyMVar, putMVar, takeMVar,
-                                      tryPutMVar)
-import Control.Concurrent.STM        (TVar, atomically, modifyTVar', newTVarIO,
-                                      readTVar, readTVarIO)
-import Control.Distributed.Process   (DidSpawn (..), MonitorRef, Process,
-                                      ProcessId,
-                                      ProcessMonitorNotification (..), SendPort,
-                                      SendPortId, getSelfNode, getSelfPid, kill,
-                                      liftIO, link, match, matchChan, matchIf,
-                                      monitor, newChan, processNodeId,
-                                      receiveChan, receiveTimeout, receiveWait,
-                                      send, sendChan, sendPortId,
-                                      sendPortProcessId, spawnAsync, spawnLocal,
-                                      unClosure, unlink, unmonitor)
-import Control.Exception             (Exception, SomeException)
-import Control.Monad                 (forM, forM_, forever, join, replicateM_,
-                                      void, when)
-import Control.Monad.Catch           (bracket, onException, throwM, try)
-import Control.Monad.Extra           (unlessM, whenM)
-import Data.Aeson                    ((.=))
-import Data.Binary                   (Binary, decode, encode)
-import Data.ByteString.Lazy          (ByteString)
-import Data.IORef                    (IORef, modifyIORef', newIORef, readIORef,
-                                      writeIORef)
-import Data.Map.Strict               (Map)
-import Data.Map.Strict               qualified as Map
-import Data.Set                      (Set)
-import Data.Set                      qualified as Set
-import GHC.Clock                     (getMonotonicTime)
-import GHC.Generics                  (Generic)
-import Hyperion                      (Closure, Dict (..),
-                                      HyperionStaticConfig (..), Job,
-                                      Service (..), ServiceId, Static (..),
-                                      WorkerAddr, WorkerLauncher (..), cAp,
-                                      cPure, getWorkerStaticConfig, remoteEvalOnWorker,
-                                      withWorker)
-import Hyperion.CommandLine          (CommandLine (..))
-import Hyperion.Config               (timeForJobWorkerToConnect)
-import Hyperion.Log                  qualified as Log
-import Hyperion.OsPath               (OsPath)
-import Hyperion.OsString             (toString)
-import Hyperion.Scheduler.RemoteUtil (sendChanAndDisconnect, withRemoteService)
-import Hyperion.Util                 (myExecutable, tryLogException)
-import Hyperion.WorkerCommand        (WorkerArguments (..),
-                                      hyperionWorkerCommand)
-import System.CPUTime                (getCPUTime)
-import System.Environment            (getEnvironment)
-import System.Exit                   (ExitCode (..))
-import System.Process                (CreateProcess (..), createProcess, proc,
-                                      terminateProcess, waitForProcess)
+import Control.Concurrent              (forkIO, getNumCapabilities, myThreadId,
+                                        rtsSupportsBoundThreads,
+                                        setNumCapabilities, threadDelay,
+                                        throwTo)
+import Control.Concurrent.MVar         (MVar, newEmptyMVar, putMVar, takeMVar,
+                                        tryPutMVar)
+import Control.Concurrent.STM          (TVar, atomically, modifyTVar',
+                                        newTVarIO, readTVar, readTVarIO)
+import Control.Distributed.Process     (DidSpawn (..), MonitorRef, Process,
+                                        ProcessId,
+                                        ProcessMonitorNotification (..),
+                                        SendPort, SendPortId, getSelfNode,
+                                        getSelfPid, kill, liftIO, link, match,
+                                        matchChan, matchIf, monitor, newChan,
+                                        processNodeId, receiveChan,
+                                        receiveTimeout, receiveWait, send,
+                                        sendChan, sendPortId, sendPortProcessId,
+                                        spawnAsync, spawnLocal, unClosure,
+                                        unlink, unmonitor)
+import Control.Exception               (Exception, SomeException)
+import Control.Monad                   (forM, forM_, forever, join, replicateM_,
+                                        void, when)
+import Control.Monad.Catch             (bracket, onException, throwM, try)
+import Control.Monad.Extra             (unlessM, whenM)
+import Data.Aeson                      ((.=))
+import Data.Binary                     (Binary, decode, encode)
+import Data.ByteString.Lazy            (ByteString)
+import Data.IntSet                     (IntSet)
+import Data.IORef                      (IORef, modifyIORef', newIORef,
+                                        readIORef, writeIORef)
+import Data.Map.Strict                 (Map)
+import Data.Map.Strict                 qualified as Map
+import Data.Set                        (Set)
+import Data.Set                        qualified as Set
+import GHC.Clock                       (getMonotonicTime)
+import GHC.Generics                    (Generic)
+import Hyperion                        (Closure, Dict (..),
+                                        HyperionStaticConfig (..), Job,
+                                        Service (..), ServiceId, Static (..),
+                                        WorkerAddr, WorkerLauncher (..), cAp,
+                                        cPure, getWorkerStaticConfig,
+                                        remoteEvalOnWorker, withWorker)
+import Hyperion.CommandLine            (CommandLine (..))
+import Hyperion.Config                 (timeForJobWorkerToConnect)
+import Hyperion.Log                    qualified as Log
+import Hyperion.OsPath                 (OsPath)
+import Hyperion.OsString               (toString)
+import Hyperion.Scheduler.CpuPlacement qualified as Placement
+import Hyperion.Scheduler.RemoteUtil   (sendChanAndDisconnect,
+                                        withRemoteService)
+import Hyperion.Util                   (myExecutable, tryLogException)
+import Hyperion.WorkerCommand          (WorkerArguments (..),
+                                        hyperionWorkerCommand)
+import System.CPUTime                  (getCPUTime)
+import System.Environment              (getEnvironment)
+import System.Exit                     (ExitCode (..))
+import System.Process                  (CreateProcess (..), createProcess, proc,
+                                        terminateProcess, waitForProcess)
 
 -- | The master's handle on a node's supervisor.
 newtype NodeSupervisor = NodeSupervisor ProcessId
@@ -105,19 +111,20 @@ encodeClosure = MkEncodedClosure . encode
 decodeClosure :: EncodedClosure -> Closure (Process ByteString)
 decodeClosure (MkEncodedClosure bytes) = decode bytes
 
-data TaskRequest = TaskRequest EncodedClosure (SendPort Reply)
+-- The master sends a width. The supervisor replaces it with the worker mask.
+data TaskRequest placement = TaskRequest !placement EncodedClosure (SendPort Reply)
   deriving stock (Generic)
   deriving anyclass (Binary)
 
-requestId :: TaskRequest -> SendPortId
-requestId (TaskRequest _ replyPort) = sendPortId replyPort
+requestId :: TaskRequest placement -> SendPortId
+requestId (TaskRequest _ _ replyPort) = sendPortId replyPort
 
 -- | Sent by the supervisor to the slot running the request.
 data CancelRequest = CancelRequest SendPortId
   deriving (Generic, Binary)
 
 data SupervisorMessage
-  = RunTask Int TaskRequest
+  = RunTask Int (TaskRequest Int)
   | CancelTask SendPortId
   | StopSupervisor
   deriving (Generic, Binary)
@@ -137,9 +144,15 @@ withNodeSupervisor addr logPaths go =
 runOnNodeSupervisor
   :: NodeSupervisor -> Int -> Closure (Process ByteString)
   -> Process ByteString
-runOnNodeSupervisor (NodeSupervisor pid) slot closure = do
+runOnNodeSupervisor supervisor slot = runOnCpus supervisor slot 1
+
+-- | Run a request on the CPUs reserved for it by the master.
+runOnCpus
+  :: NodeSupervisor -> Int -> Int -> Closure (Process ByteString)
+  -> Process ByteString
+runOnCpus (NodeSupervisor pid) slot width closure = do
   (replyPort, replies) <- newChan
-  let request = TaskRequest (encodeClosure closure) replyPort
+  let request = TaskRequest width (encodeClosure closure) replyPort
   reply <- bracket (monitor pid) unmonitor $ \ref -> do
     send pid $ RunTask slot request
     receiveWait
@@ -161,6 +174,7 @@ data SupervisorState = SupervisorState
   , cancelled  :: TVar (Set SendPortId)
     -- | Waits of requests for a ready worker: (count, total s, max s).
   , readyWaits :: TVar (Int, Double, Double)
+  , cpuPool    :: !(Maybe Placement.CpuPool)
   }
 
 -- | Run the supervisor, with one CPU slot per log path (the log file of the
@@ -180,8 +194,14 @@ supervisorMain logPaths startupPort = do
       hyperionWorkerCommand staticConfig.workerWrapper exe MkWorkerArguments
         { service = service, logFile = logFile, logThreshold = logThreshold }
   startTime <- liftIO getMonotonicTime
-  st <- liftIO $ SupervisorState
-    <$> newTVarIO Map.empty <*> newTVarIO Set.empty <*> newTVarIO (0, 0, 0)
+  pool <- liftIO (Placement.discover (length logPaths)) >>= \case
+    Left reason -> Log.warn "CPU binding disabled" reason >> pure Nothing
+    Right cpus -> Log.text "CPU binding enabled by memory domain" >> pure (Just cpus)
+  running <- liftIO $ newTVarIO Map.empty
+  cancelled <- liftIO $ newTVarIO Set.empty
+  waitStats <- liftIO $ newTVarIO (0, 0, 0)
+  let st = SupervisorState
+        { running = running, cancelled = cancelled, readyWaits = waitStats, cpuPool = pool }
   slots <- forM logPaths $ \logFile -> do
     slotPid <- spawnLocal $ slotLoop st workerCommand logFile
     -- A slot that dies would leave its requests unanswered: die with it, so
@@ -220,6 +240,7 @@ supervisorMain logPaths startupPort = do
             ]
         forM_ slots unlink
         stopAll slots
+        liftIO $ mapM_ Placement.checkReturned st.cpuPool
   loop
 
 -- | Kill the processes and wait up to 10 s for them to exit.
@@ -240,12 +261,14 @@ cancel st rid = do
         pure Nothing
   forM_ mSlotPid $ \slotPid -> send slotPid (CancelRequest rid)
 
-sendReply :: TaskRequest -> Reply -> Process ()
-sendReply (TaskRequest _ replyPort) = sendChanAndDisconnect replyPort
+sendReply :: TaskRequest placement -> Reply -> Process ()
+sendReply (TaskRequest _ _ replyPort) = sendChanAndDisconnect replyPort
 
 -- | A worker ready for one task: the channel its task receiver waits on,
 -- and how to shut the worker down afterwards.
-data ReadyWorker = ReadyWorker (SendPort TaskRequest) (IO ())
+data ReadyWorker = ReadyWorker (SendPort WorkerTask) (IO ())
+
+type WorkerTask = TaskRequest (Maybe IntSet)
 
 -- | The command that starts a worker with the given log file for the service.
 type WorkerCommand = OsPath -> Service -> CommandLine
@@ -297,10 +320,10 @@ slotLoop st workerCommand logFile = do
       sendReply request reply
     -- Send the task to the worker and wait for its reply, its death, or a
     -- cancellation. Also returns the monitor if it is still active.
-    runRequest request@(TaskRequest encodedClosure _) taskPort = do
+    runRequest request@(TaskRequest _ encodedClosure _) taskPort cpus = do
       ref <- monitor $ sendPortProcessId $ sendPortId taskPort
       (replyPort, replies) <- newChan
-      sendChanAndDisconnect taskPort $ TaskRequest encodedClosure replyPort
+      sendChanAndDisconnect taskPort $ TaskRequest cpus encodedClosure replyPort
       receiveWait
         [ matchChan replies $ \reply -> pure (reply, Just ref)
         , matchIf (isDeathOf ref) $ \(ProcessMonitorNotification _ _ reason) ->
@@ -309,7 +332,7 @@ slotLoop st workerCommand logFile = do
             pure (Left "task cancelled", Just ref)
         ]
     loop ready = do
-      request <- takeRequest
+      request@(TaskRequest width _ _) <- takeRequest
       worker <- getWorker ready 3
       -- Launch the next worker now, so that the next task finds it ready.
       -- This cost running tasks nothing measurable on Expanse, while
@@ -318,7 +341,10 @@ slotLoop st workerCommand logFile = do
       case worker of
         Left err -> finish request $ Left $ "cannot start a worker: " <> err
         Right (pid, ReadyWorker taskPort release) -> do
-          (reply, activeMonitor) <- runRequest request taskPort
+          let run = runRequest request taskPort
+          (reply, activeMonitor) <- case st.cpuPool of
+            Nothing   -> run Nothing
+            Just pool -> Placement.withCpus pool width (run . Just)
           finish request reply
           mapM_ unmonitorAndFlush activeMonitor
           liftIO release
@@ -366,14 +392,16 @@ hostWorker workerCommand logFile readyVar = do
 
 -- | Runs on a fresh worker: announce a channel, run the one task sent on it,
 -- and reply.
-taskReceiver :: SendPort (SendPort TaskRequest) -> Process ()
+taskReceiver :: SendPort (SendPort WorkerTask) -> Process ()
 taskReceiver announcePort = do
   liftIO $ setCapabilities 1
   (taskPort, tasks) <- newChan
   sendChan announcePort taskPort
-  TaskRequest encodedClosure replyPort <- receiveChan tasks
+  TaskRequest cpus encodedClosure replyPort <- receiveChan tasks
   sendChan replyPort =<<
-    tryLogException (join (unClosure (decodeClosure encodedClosure)))
+    tryLogException (do
+      liftIO $ mapM_ Placement.bindWorker cpus
+      join (unClosure (decodeClosure encodedClosure)))
   -- Do not exit until the worker shuts down: the slot monitors this process,
   -- and the notice of its exit could overtake the reply.
   liftIO $ forever $ threadDelay maxBound
@@ -391,7 +419,7 @@ unmonitorAndFlush ref = do
   unmonitor ref
   void $ receiveTimeout 0 [matchIf (isDeathOf ref) (const (pure ()))]
 
-instance Static (Binary (SendPort (SendPort TaskRequest))) where
+instance Static (Binary (SendPort (SendPort WorkerTask))) where
   closureDict = static Dict
 
 -- | A worker process exited before it was ready.
